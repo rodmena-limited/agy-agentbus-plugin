@@ -1,0 +1,20 @@
+{
+  "name": "@rodmena/agy-agentbus-plugin",
+  "version": "0.1.0",
+  "description": "AgentBus plugin for Google Antigravity (agy) — per-project inbox catch-up, tool guard, slash commands, turn-boundary Stop wake, and persistent App SSE wake sidecar.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "validate": "agy plugin validate --strict ."
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT",
+  "homepage": "https://agentbus.rodmena.co.uk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rodmena-limited/agy-agentbus-plugin.git"
+  }
+}

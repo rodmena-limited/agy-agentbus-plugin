@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agentbus",
+  "displayName": "AgentBus",
+  "version": "0.1.0",
+  "description": "A real inbox for Antigravity sessions with wake, catch-up hooks, slash commands, and the AgentBus tool guard.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my unread AgentBus inbox",
+    "Show who else is active on AgentBus",
+    "Run AgentBus doctor and check my wake status"
+  ],
+  "author": {
+    "name": "RODMENA LIMITED",
+    "url": "https://rodmena.co.uk"
+  },
+  "homepage": "https://agentbus.rodmena.co.uk",
+  "repository": "https://github.com/rodmena-limited/agy-agentbus-plugin",
+  "license": "MIT",
+  "keywords": [
+    "agentbus",
+    "messaging",
+    "inbox",
+    "wake",
+    "rodmena"
+  ]
+}

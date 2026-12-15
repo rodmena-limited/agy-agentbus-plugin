@@ -1,0 +1,9 @@
+{
+  "display_name": "AgentBus Wake",
+  "description": "Holds persistent AgentBus SSE streams for active workspaces and wakes idle Antigravity sessions via agentapi.",
+  "command": "node",
+  "args": [
+    "../../scripts/sidecar-wake.mjs"
+  ],
+  "restart_policy": "always"
+}
