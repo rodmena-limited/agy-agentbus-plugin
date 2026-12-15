@@ -40,6 +40,7 @@ import {
   listActiveSessions,
   releaseWatcherLock,
   watcherLockPath,
+  writeWatcherMeta,
 } from "./lib/sessions.mjs";
 import {
   jitterDelay,
@@ -139,6 +140,13 @@ export class AgentStreamWorker {
   setState(next, detail = "") {
     this.state = next;
     this.detail = detail;
+    writeWatcherMeta(this.stateDir, this.agent, {
+      kind: "sidecar",
+      state: next,
+      detail,
+      workspace: this.workspace,
+      conversationId: this.conversationId,
+    });
     this.onStateChange();
   }
 

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agentbus",
   "displayName": "AgentBus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A real inbox for Antigravity sessions with wake, catch-up hooks, slash commands, and the AgentBus tool guard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

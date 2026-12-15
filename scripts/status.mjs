@@ -21,6 +21,7 @@ import {
   checkExternalWatcher,
   getRegisteredSession,
   inspectWatcherLock,
+  readWatcherMeta,
   watcherLockPath,
 } from "./lib/sessions.mjs";
 import { readWakeState, recentWakes, WAKE_RATE_MAX, wakeOff, wakeStatePath } from "./lib/wake.mjs";
@@ -90,12 +91,18 @@ export async function collectStatus(options = {}) {
   } catch {
     /* sidecar not running yet */
   }
+  const watcherMeta = readWatcherMeta(stateDir, id.agent);
   const agentSidecar = sidecarSnapshot?.agents?.[id.agent] || null;
+  const liveMeta = lock.held && watcherMeta?.pid === lock.pid ? watcherMeta : null;
+  const watcherKind = liveMeta?.kind || (agentSidecar && lock.held ? "sidecar" : null);
+  const reportedState =
+    liveMeta?.state || agentSidecar?.state || (lock.held ? "running" : "not-running");
   base.sidecar = {
     lockHeld: lock.held,
     pid: lock.pid || null,
-    reportedState: agentSidecar?.state || (lock.held ? "running" : "not-running"),
-    detail: agentSidecar?.detail || "",
+    kind: watcherKind,
+    reportedState,
+    detail: liveMeta?.detail || agentSidecar?.detail || "",
   };
 
   if (!keyInfo.key) {
@@ -126,8 +133,13 @@ export async function collectStatus(options = {}) {
     base.wakeMode = "off";
     base.detail = "AGENTBUS_WAKE=off (catch-up and tool guard remain active).";
   } else if (lock.held) {
-    base.wakeMode = `active-sidecar (${base.sidecar.reportedState})`;
-    base.detail = `Antigravity App SSE sidecar (pid ${lock.pid}) holds the live wake stream.`;
+    if (watcherKind === "watch-once") {
+      base.wakeMode = `active-watch (${reportedState})`;
+      base.detail = `Non-blocking SSE wake listener (pid ${lock.pid}) holds the live wake stream.`;
+    } else {
+      base.wakeMode = `active-sidecar (${reportedState})`;
+      base.detail = `Antigravity App SSE sidecar (pid ${lock.pid}) holds the live wake stream.`;
+    }
   } else if (external.held) {
     base.wakeMode = "passive";
     base.detail = `Another session holds the wake stream (${external.summary}).`;

@@ -4,20 +4,27 @@
  *
  * Subcommands:
  *   session-start   Verify bound key, register conversation for sidecar, seed
- *                   wake cursor, run `agentbus-hook session-start`.
+ *                   wake cursor, run `agentbus-hook session-start`, and prompt
+ *                   interactive CLI sessions to arm non-blocking `watch-once.mjs`
+ *                   when no live SSE watcher holds the agent.
  *   pre-invocation  Debounced on invocationNum === 0: refresh session registry,
- *                   drain one-time notices, run `agentbus-hook pending`.
+ *                   drain one-time notices, run `agentbus-hook pending` ONLY
+ *                   when content changed and not redundant with SessionStart or
+ *                   a wake handover that just fired.
  *   pre-tool-use    Run `agentbus-hook pre-tool-use`; block ONLY on verified
  *                   deny, degrade to allow with a one-time UNVETTED warning.
- *   stop            Bounded turn-boundary wake when no sidecar/external watcher
- *                   owns the stream and the turn finished cleanly.
+ *   stop            Bounded turn-boundary wake when no live SSE watcher (sidecar
+ *                   or `watch-once.mjs`) or external harness owns the stream.
+ *                   Allows bounded continuation turns (`executionNum < cap`)
+ *                   backed by the durable monotonic `agent_seq` cursor.
  *
  * Contract: ALWAYS prints one valid camelCase JSON object on stdout and exits 0.
  */
 import { realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  appendLog,
+  appendLogSync,
   clip,
   getCliBin,
   getHookBin,
@@ -36,22 +43,33 @@ import {
 } from "./lib/identity.mjs";
 import {
   checkExternalWatcher,
+  consumeSkipNextPending,
   drainQueuedNotices,
   inspectWatcherLock,
   markOnceFlag,
+  markSessionStartHandled,
   queueOnceNotice,
   registerSession,
+  shouldInjectPending,
   watcherLockPath,
 } from "./lib/sessions.mjs";
 import {
   evaluateWake,
   parseInboxRows,
+  readWakeState,
   seedWakeCursor,
   wakeOff,
   wakeStatePath,
 } from "./lib/wake.mjs";
 
 const MAX_STOP_WINDOW_SEC = 20; // strictly under the 30s hook timeout in hooks.json
+const DEFAULT_MAX_STOP_CONTINUATIONS = 5;
+const RECENT_HANDOVER_SUPPRESS_MS = 15_000;
+const WATCH_ONCE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "watch-once.mjs");
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
 
 function makeInboxReader(agent, key, workspace, env, run = runBin) {
   return async (_who, argv, timeoutMs = 8_000) => {
@@ -95,14 +113,14 @@ export async function handleSessionStart(payload, options = {}) {
 
   const id = resolveIdentity(payload, env);
   if (id.source === "invalid-name") {
-    await appendLog(`session-start rejected invalid agent name: ${oneline(id.rejected, 80)}`, env);
+    appendLogSync(`session-start rejected invalid agent name: ${oneline(id.rejected, 80)}`, env);
     return {};
   }
   if (!id.agent) return {};
 
   const { key, keyPath } = resolveKey(id.agent, env);
   if (!key) {
-    await appendLog(`session-start: no credential for ${id.agent} (expected ${keyPath})`, env);
+    appendLogSync(`session-start: no credential for ${id.agent} (expected ${keyPath})`, env);
     return {};
   }
 
@@ -118,7 +136,7 @@ export async function handleSessionStart(payload, options = {}) {
     now,
   });
   if (!binding.ok && !binding.unknown) {
-    await appendLog(`session-start refused ${id.agent}: ${binding.detail}`, env);
+    appendLogSync(`session-start refused ${id.agent}: ${binding.detail}`, env);
     if (!convId || markOnceFlag(stateDir, convId, "binding-refused")) {
       return systemMessageResponse([
         `AgentBus: ${id.agent} — ${binding.detail}. Run \`agentbus setup agy\` (or mint a session key bound to ${id.agent}); the plugin stays silent until then.`,
@@ -127,7 +145,7 @@ export async function handleSessionStart(payload, options = {}) {
     return {};
   }
   if (!binding.ok && binding.unknown) {
-    await appendLog(`session-start unverified key binding for ${id.agent}: ${binding.detail}`, env);
+    appendLogSync(`session-start unverified key binding for ${id.agent}: ${binding.detail}`, env);
     if (!convId || markOnceFlag(stateDir, convId, "binding-unverified")) {
       notices.push(
         `AgentBus: could not verify the key binding for ${id.agent} (${binding.detail}); continuing unverified. Run \`agentbus doctor\` if this persists.`,
@@ -144,19 +162,25 @@ export async function handleSessionStart(payload, options = {}) {
     });
   }
 
+  let passive = false;
+  const localLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
   const wakeFile = wakeStatePath(id.agent, stateDir);
+
   if (!wakeOff(env)) {
     const inboxFn = makeInboxReader(id.agent, key, id.workspace, env, run);
     try {
       const seeded = await seedWakeCursor(wakeFile, id.agent, inboxFn, now);
-      await appendLog(
+      appendLogSync(
         seeded === undefined
           ? `session-start cursor seed skipped for ${id.agent}: wake lock busy`
           : `session-start cursor seeded for ${id.agent} at ${seeded}`,
         env,
       );
     } catch (err) {
-      await appendLog(`session-start cursor seed failed for ${id.agent}: ${oneline(err.message, 160)}`, env);
+      appendLogSync(
+        `session-start cursor seed failed for ${id.agent}: ${oneline(err.message, 160)}`,
+        env,
+      );
     }
 
     const external = await checkExternalWatcher(id.agent, key, {
@@ -165,7 +189,8 @@ export async function handleSessionStart(payload, options = {}) {
       run,
     });
     if (external.held) {
-      await appendLog(`session-start: ${id.agent} is PASSIVE (held by ${external.summary})`, env);
+      passive = true;
+      appendLogSync(`session-start: ${id.agent} is PASSIVE (held by ${external.summary})`, env);
       notices.push(
         `AgentBus: ${id.agent} is already watched by another session (${external.summary}); this Antigravity session will stay passive for wake while catch-up and the tool guard remain active.`,
       );
@@ -181,6 +206,31 @@ export async function handleSessionStart(payload, options = {}) {
   const catchUp = startRes.code === 0 ? startRes.stdout.trim() : "";
   if (catchUp) {
     notices.unshift(clip(catchUp));
+  }
+
+  // Prevent the immediate Turn-1 PreInvocation from double-injecting the same
+  // unread summary milliseconds after SessionStart.
+  if (convId) {
+    markSessionStartHandled(stateDir, convId, catchUp);
+  }
+
+  // In interactive sessions where no App sidecar, watch-once listener, or
+  // external harness already holds this agent's SSE stream, prompt the agent to
+  // arm the non-blocking background SSE listener so idle CLI sessions wake
+  // automatically without blocking the user prompt.
+  if (
+    !wakeOff(env) &&
+    !passive &&
+    !localLock.held &&
+    env.AGENTBUS_AGY_AUTO_WATCH !== "0" &&
+    id.workspace
+  ) {
+    const cmd = `node ${shellQuote(WATCH_ONCE_SCRIPT)} --workspace ${shellQuote(id.workspace)}`;
+    notices.push(
+      `AgentBus live wake is not armed yet for ${id.agent}. If this is an interactive session (not a one-shot -p print run), arm the non-blocking background SSE wake listener right away via \`run_command\` with \`WaitMsBeforeAsync: 500\`, \`IsDaemon: false\`, and no \`NotificationTimeoutSeconds\`:\n` +
+        `  ${cmd}\n` +
+        `Do not wait for it; continue handling the user's prompt. Whenever it exits with new mail, read each message in full, verify sender, reply in-thread, ack, and re-arm it.`,
+    );
   }
 
   return systemMessageResponse(notices);
@@ -221,16 +271,31 @@ export async function handlePreInvocation(payload, options = {}) {
 
   const notices = convId ? drainQueuedNotices(stateDir, convId) : [];
 
-  const pendingRes = await run(getHookBin(env), ["pending"], {
-    env,
-    extraEnv: { AGENTBUS_AGENT: id.agent, AGENTBUS_API_KEY: key },
-    cwd: id.workspace || undefined,
-    stdin: "{}",
-    timeoutMs: 8_000,
-  });
-  const pendingText = pendingRes.code === 0 ? pendingRes.stdout.trim() : "";
-  if (pendingText) {
-    notices.unshift(clip(pendingText));
+  // Skip redundant pending check immediately after SessionStart (Turn 1) or
+  // right after a wake handover (watch-once / Stop) that just surfaced the mail.
+  const skippedTurn1 = convId ? consumeSkipNextPending(stateDir, convId) : false;
+  let recentlyHandedOver = false;
+  try {
+    const { state } = readWakeState(wakeStatePath(id.agent, stateDir));
+    if (state.lastHandoverAt && now - state.lastHandoverAt < RECENT_HANDOVER_SUPPRESS_MS) {
+      recentlyHandedOver = true;
+    }
+  } catch {
+    /* best effort */
+  }
+
+  if (!skippedTurn1 && !recentlyHandedOver) {
+    const pendingRes = await run(getHookBin(env), ["pending"], {
+      env,
+      extraEnv: { AGENTBUS_AGENT: id.agent, AGENTBUS_API_KEY: key },
+      cwd: id.workspace || undefined,
+      stdin: "{}",
+      timeoutMs: 8_000,
+    });
+    const pendingText = pendingRes.code === 0 ? pendingRes.stdout.trim() : "";
+    if (shouldInjectPending(stateDir, convId, pendingText)) {
+      notices.unshift(clip(pendingText));
+    }
   }
 
   return systemMessageResponse(notices);
@@ -250,7 +315,7 @@ export async function handlePreToolUse(payload, options = {}) {
   const { key } = resolveKey(id.agent, env);
   if (!key) {
     const msg = `AgentBus: workspace declares agent ${id.agent} but no credential was found; tool calls run UNVETTED until \`agentbus signin\` / bound key is restored.`;
-    await appendLog(`pre-tool-use degraded (no key) for ${id.agent}`, env);
+    appendLogSync(`pre-tool-use degraded (no key) for ${id.agent}`, env);
     queueOnceNotice(stateDir, noticeConvId, "guard-no-key", msg);
     return {};
   }
@@ -267,25 +332,49 @@ export async function handlePreToolUse(payload, options = {}) {
   const verdict = guardVerdict(res);
   const toolName = payload?.toolCall?.name || "unknown";
   if (verdict.block) {
-    await appendLog(`pre-tool-use blocked ${toolName} for ${id.agent}: ${oneline(verdict.reason, 200)}`, env);
+    appendLogSync(
+      `pre-tool-use blocked ${toolName} for ${id.agent}: ${oneline(verdict.reason, 200)}`,
+      env,
+    );
     return toAgyPreToolUseOutput(verdict);
   }
   if (verdict.degraded) {
-    await appendLog(`pre-tool-use degraded on ${toolName} for ${id.agent}: ${oneline(verdict.reason, 200)}`, env);
+    appendLogSync(
+      `pre-tool-use degraded on ${toolName} for ${id.agent}: ${oneline(verdict.reason, 200)}`,
+      env,
+    );
     queueOnceNotice(stateDir, noticeConvId, "guard-degraded", verdict.reason);
   }
   return {};
 }
 
 export async function handleStop(payload, options = {}) {
-  const { env = process.env, run = runBin, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = options;
+  const {
+    env = process.env,
+    run = runBin,
+    now = () => Date.now(),
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  } = options;
   const stop = { decision: "stop" };
 
   if (isSubagentPayload(payload)) return stop;
-  if (payload?.continuationActive === true) return stop;
   if (payload?.fullyIdle === false) return stop;
   if (payload?.terminationReason && payload.terminationReason !== "NO_TOOL_CALL") return stop;
   if (wakeOff(env)) return stop;
+
+  // Bounded continuation cap instead of blocking all `continuationActive` turns:
+  // our durable monotonic `agent_seq` cursor + 12/hr rate limit prevent loops
+  // while still letting follow-up replies wake multi-agent conversations.
+  const maxContinuations = parseBoundedInt(
+    env.AGENTBUS_AGY_MAX_STOP_CONTINUATIONS,
+    DEFAULT_MAX_STOP_CONTINUATIONS,
+    1,
+    20,
+  );
+  const execNum = typeof payload?.executionNum === "number" ? payload.executionNum : 0;
+  if (execNum >= maxContinuations) {
+    return stop;
+  }
 
   const id = resolveIdentity(payload, env);
   if (!id.agent) return stop;
@@ -305,10 +394,14 @@ export async function handleStop(payload, options = {}) {
   });
   if (!binding.ok && !binding.unknown) return stop;
 
-  // Yield to an active Antigravity App SSE sidecar to prevent duplicate wakes.
-  const sidecarLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
-  if (sidecarLock.held) {
-    await appendLog(`stop wake yielded for ${id.agent}: sidecar pid ${sidecarLock.pid} holds stream`, env);
+  // Yield immediately when an active SSE watcher (App sidecar OR background
+  // `watch-once.mjs`) already owns this agent's stream.
+  const localLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
+  if (localLock.held) {
+    appendLogSync(
+      `stop wake yielded for ${id.agent}: active watcher pid ${localLock.pid} holds stream`,
+      env,
+    );
     return stop;
   }
 
@@ -319,7 +412,7 @@ export async function handleStop(payload, options = {}) {
     run,
   });
   if (external.held) {
-    await appendLog(`stop wake passive for ${id.agent}: held by ${external.summary}`, env);
+    appendLogSync(`stop wake passive for ${id.agent}: held by ${external.summary}`, env);
     return stop;
   }
 
@@ -334,22 +427,18 @@ export async function handleStop(payload, options = {}) {
   const inboxFn = makeInboxReader(id.agent, key, id.workspace, env, run);
   const deadline = now() + windowSec * 1000;
 
-  let firstPass = true;
   for (;;) {
     let outcome;
     try {
       outcome = await evaluateWake(wakeFile, id.agent, inboxFn, {
         now: now(),
-        recordTurnEnd: firstPass,
-        log: (line) => {
-          void appendLog(line, env);
-        },
+        recordTurnEnd: false,
+        log: (line) => appendLogSync(`stop[${id.agent}] ${line}`, env),
       });
     } catch (err) {
-      await appendLog(`stop wake state error for ${id.agent}: ${oneline(err.message, 160)}`, env);
+      appendLogSync(`stop wake state error for ${id.agent}: ${oneline(err.message, 160)}`, env);
       return stop;
     }
-    firstPass = false;
 
     if (outcome.corruptNotice && convId) {
       queueOnceNotice(stateDir, convId, "wake-corrupt", outcome.corruptNotice);
@@ -358,13 +447,17 @@ export async function handleStop(payload, options = {}) {
     if (outcome.action === "deliver") {
       return { decision: "continue", reason: outcome.text };
     }
-    if (outcome.action === "skip_backlog" || outcome.action === "rate_limited" || outcome.action === "backlog_error") {
+    if (
+      outcome.action === "skip_backlog" ||
+      outcome.action === "rate_limited" ||
+      outcome.action === "backlog_error"
+    ) {
       if (outcome.notice && convId) {
         queueOnceNotice(stateDir, convId, `wake-${outcome.action}`, outcome.notice);
       }
       return stop;
     }
-    if (outcome.action === "throttled" || outcome.action === "locked" || outcome.action === "inbox_error") {
+    if (outcome.action === "locked" || outcome.action === "inbox_error") {
       return stop;
     }
 
@@ -399,7 +492,7 @@ async function main() {
       output = await handleStop(payload);
     }
   } catch (err) {
-    await appendLog(`hook ${subcommand} unexpected error: ${oneline(String(err), 200)}`);
+    appendLogSync(`hook ${subcommand} unexpected error: ${oneline(String(err), 200)}`);
     output = subcommand === "stop" ? { decision: "stop" } : {};
   }
   process.stdout.write(`${JSON.stringify(output)}\n`);

@@ -15,12 +15,13 @@ Run both diagnostics and report the results plainly without softening them:
    ```
 
 State the effective wake state first:
-- **ACTIVE (App sidecar)**: The `agentbus/agentbus-wake` sidecar holds a live
-  `GET /v1/stream` SSE connection and wakes idle conversations via `agentapi`.
-- **TURN-BOUNDARY (CLI/IDE Stop hook)**: No live SSE sidecar holds the stream;
+- **ACTIVE (`active-watch` or `active-sidecar`)**: Either the non-blocking CLI
+  SSE listener (`watch-once.mjs`) or the Antigravity App sidecar
+  (`agentbus/agentbus-wake`) holds a live `GET /v1/stream` connection and wakes
+  this idle session automatically.
+- **TURN-BOUNDARY (CLI/IDE Stop hook)**: No live SSE listener holds the stream;
   fresh mail surfaces on `SessionStart`, `PreInvocation`, and at turn end via
-  `Stop` (set `AGENTBUS_AGY_STOP_WINDOW=20` for a turn-end grace window, or run
-  `agentbus service` for always-on daemon reachability).
+  `Stop`. Run `/bus-watch` to arm continuous non-blocking idle wake.
 - **PASSIVE**: Another live session (such as Claude Code or omo) already holds
   this agent's wake stream, so this session will not duplicate wakes.
 - **OFF / DOWN**: No `.agentbus/agent` in this workspace, `AGENTBUS_WAKE=off`,

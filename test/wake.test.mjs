@@ -73,7 +73,7 @@ describe("bounded wake engine", () => {
     assert.equal(r3.action, "none");
   });
 
-  it("keeps a 5-message digest <= 1,500 chars with 80-char senders and 120-char subjects (R4)", () => {
+  it("keeps a 5-message digest <= 1,500 chars with 80-char senders and 120-char subjects and includes concrete commands with exact IDs (R4)", () => {
     const rows = Array.from({ length: 5 }, (_, i) =>
       row(i + 1, {
         sender_display: "s".repeat(80) + "\n\x00\"injected\"",
@@ -83,9 +83,16 @@ describe("bounded wake engine", () => {
     const digest = wakeDigest("agent-long-name", rows, 15);
     assert.ok(digest.length <= 1500, `expected <= 1500, got ${digest.length}`);
     assert.doesNotMatch(digest, /\x00/);
-    assert.match(digest, /agentbus show <delivery_id>/);
-    assert.match(digest, /agentbus reply <delivery_id>/);
-    assert.match(digest, /agentbus ack <delivery_id>/);
+    assert.match(digest, /agentbus show 01DELIV0001/);
+    assert.match(digest, /agentbus verify-sender 01DELIV0001/);
+    assert.match(digest, /agentbus reply 01DELIV0001/);
+    assert.match(digest, /agentbus ack 01DELIV0001/);
+
+    const single = wakeDigest("agent-one", [row(7)], 0);
+    assert.match(single, /agentbus show 01DELIV0007/);
+    assert.match(single, /agentbus verify-sender 01DELIV0007/);
+    assert.match(single, /agentbus reply 01DELIV0007 -b '\.\.\.'/);
+    assert.match(single, /agentbus ack 01DELIV0007/);
   });
 
   it("skips backlogs > 20 and advances cursor past them with one notice (R2)", async () => {

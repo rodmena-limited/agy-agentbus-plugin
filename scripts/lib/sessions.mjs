@@ -3,6 +3,7 @@
  * watcher lock management (with stale-PID takeover), and `watch-check`
  * coordination with other harnesses (Claude Code, omo).
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -149,8 +150,84 @@ export function drainQueuedNotices(stateDir, conversationId) {
   return messages;
 }
 
+/**
+ * Mark that `SessionStart` just injected catch-up for `conversationId`, so the
+ * immediate Turn-1 `PreInvocation (invocationNum=0)` does not double-inject
+ * the exact same unread list milliseconds later.
+ */
+export function markSessionStartHandled(stateDir, conversationId, catchUpText = "") {
+  if (!stateDir || !conversationId) return false;
+  const file = sessionFlagsPath(stateDir, conversationId);
+  const data = readJsonObj(file);
+  data.skipNextPending = true;
+  if (catchUpText) {
+    data.lastCatchUpAt = Date.now();
+  }
+  return writeJsonAtomic(file, data);
+}
+
+/**
+ * Consume the one-shot `skipNextPending` flag set by `SessionStart`.
+ * Returns true if the Turn-1 `PreInvocation` should skip redundant `pending`.
+ */
+export function consumeSkipNextPending(stateDir, conversationId) {
+  if (!stateDir || !conversationId) return false;
+  const file = sessionFlagsPath(stateDir, conversationId);
+  const data = readJsonObj(file);
+  if (!data.skipNextPending) return false;
+  data.skipNextPending = false;
+  writeJsonAtomic(file, data);
+  return true;
+}
+
+/**
+ * Deduplicate `PreInvocation` pending notices across turns so identical unread
+ * text (e.g. unacked setup notifications) is not re-injected into the trajectory
+ * on every user prompt. Clearing when `pendingText` is empty allows future mail
+ * to inject cleanly.
+ */
+export function shouldInjectPending(stateDir, conversationId, pendingText) {
+  const normalized = String(pendingText ?? "").trim();
+  if (!stateDir || !conversationId) return Boolean(normalized);
+  const file = sessionFlagsPath(stateDir, conversationId);
+  const data = readJsonObj(file);
+  if (!normalized) {
+    if (data.lastPendingHash) {
+      data.lastPendingHash = "";
+      writeJsonAtomic(file, data);
+    }
+    return false;
+  }
+  const hash = createHash("sha256").update(normalized).digest("hex").slice(0, 24);
+  if (data.lastPendingHash === hash) return false;
+  data.lastPendingHash = hash;
+  writeJsonAtomic(file, data);
+  return true;
+}
+
+/** Unified watcher lock shared across `sidecar-wake.mjs` and `watch-once.mjs`. */
 export function watcherLockPath(stateDir, agent) {
-  return join(stateDir, `sidecar-watch-${encodeURIComponent(agent)}.lock`);
+  return join(stateDir, `watch-${encodeURIComponent(agent)}.lock`);
+}
+
+export function watcherMetaPath(stateDir, agent) {
+  return join(stateDir, `watcher-meta-${encodeURIComponent(agent)}.json`);
+}
+
+export function writeWatcherMeta(stateDir, agent, meta) {
+  if (!stateDir || !agent) return false;
+  return writeJsonAtomic(watcherMetaPath(stateDir, agent), {
+    pid: process.pid,
+    agent,
+    ...meta,
+    updatedAt: Date.now(),
+  });
+}
+
+export function readWatcherMeta(stateDir, agent) {
+  if (!stateDir || !agent) return null;
+  const data = readJsonObj(watcherMetaPath(stateDir, agent));
+  return data.pid ? data : null;
 }
 
 export function pidAlive(pid) {

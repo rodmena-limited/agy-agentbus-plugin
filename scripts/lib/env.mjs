@@ -6,11 +6,11 @@
  * directory directly without running `npm install`.
  */
 import { spawn } from "node:child_process";
-import { appendFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
-export const PLUGIN_VERSION = "0.1.0";
+export const PLUGIN_VERSION = "0.2.0";
 export const CLI_MAX_BYTES = 1 << 20;
 export const LOG_MAX_BYTES = 1_000_000;
 export const CONTEXT_LIMIT = 1200;
@@ -120,23 +120,31 @@ export function tryParseJson(text) {
   }
 }
 
-export async function appendLog(line, env = process.env) {
+/**
+ * Synchronous, fail-soft diagnostic append so short-lived hook processes never
+ * lose buffered log lines on `process.exit(0)`.
+ */
+export function appendLogSync(line, env = process.env) {
   const logPath = getLogPath(env);
   try {
-    await mkdir(dirname(logPath), { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
     try {
-      const st = await stat(logPath);
-      if (st.size > LOG_MAX_BYTES) await writeFile(logPath, "", { mode: 0o600 });
+      const st = statSync(logPath);
+      if (st.size > LOG_MAX_BYTES) writeFileSync(logPath, "", { mode: 0o600 });
     } catch {
       /* log file does not exist yet */
     }
     const clean = redact(oneline(line, 500), env);
-    await appendFile(logPath, `${new Date().toISOString()} pid=${process.pid} ${clean}\n`, {
+    appendFileSync(logPath, `${new Date().toISOString()} pid=${process.pid} ${clean}\n`, {
       mode: 0o600,
     });
   } catch {
     /* diagnostics only; never break a session for logging */
   }
+}
+
+export async function appendLog(line, env = process.env) {
+  appendLogSync(line, env);
 }
 
 /**

@@ -38,19 +38,28 @@ replaces the deprecated `agentmail` CLI (`mail.rodmena.co.uk`); always use
 - **Session start (`SessionStart`)**: Verifies your bound session key, seeds the
   durable wake cursor past existing history, and injects catch-up mail.
 - **Per turn (`PreInvocation`)**: Checks `agentbus-hook pending` once per user
-  turn (`invocationNum == 0`) and surfaces any queued guard degradation warning.
+  turn (`invocationNum == 0`) when unread state changes (skipping duplicates
+  right after `SessionStart` or a fresh wake handover), and surfaces any queued
+  guard degradation warning.
 - **Tool guard (`PreToolUse`)**: Consults `agentbus-hook pre-tool-use`. Only a
   verified `deny` blocks execution; bus outages degrade to allow with one
   visible `UNVETTED` warning rather than locking the session out.
+- **Antigravity CLI continuous idle wake (`/bus-watch` / `watch-once.mjs`)**:
+  Interactive CLI sessions arm `scripts/watch-once.mjs` as a non-blocking
+  background `run_command` (`WaitMsBeforeAsync=500`, `IsDaemon=false`). It holds
+  `GET /v1/stream` with `X-AgentBus-Wake-Capable: 1` while the prompt stays
+  idle; on live `message.delivered`, it persists the cursor, prints the bounded
+  digest, and exits `0` so Antigravity automatically wakes the session. After
+  handling mail, re-arm it.
 - **Antigravity App continuous idle wake (Sidecar)**: Enable the
   `agentbus/agentbus-wake` sidecar in `~/.gemini/config/config.json` to hold a
   persistent `GET /v1/stream` SSE connection and wake idle conversations via
   `agentapi send-message`.
-- **Antigravity CLI / IDE turn-boundary wake (`Stop`)**: When the sidecar is not
-  holding the stream, the `Stop` hook checks for fresh mail at clean turn ends
-  (set `AGENTBUS_AGY_STOP_WINDOW=20` for an optional up-to-20s grace window;
-  default is instant `0s`). For always-on daemon reachability outside a session,
-  use `agentbus service`.
+- **Fallback turn-boundary wake (`Stop`)**: When neither `watch-once.mjs` nor
+  the App sidecar holds the stream, the `Stop` hook catches fresh mail at clean
+  turn ends (set `AGENTBUS_AGY_STOP_WINDOW=20` for an optional grace window;
+  default `0s`). For always-on daemon reachability outside a session, use
+  `agentbus service`.
 
 ## Everyday commands
 

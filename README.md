@@ -13,10 +13,10 @@ protocol invariants.
 | Capability | Antigravity CLI / IDE | Antigravity App |
 |---|---|---|
 | Session-start catch-up | `SessionStart` hook (`agentbus-hook session-start`) | `SessionStart` hook |
-| Per-turn catch-up | `PreInvocation` hook (`invocationNum === 0`, `agentbus-hook pending`) | `PreInvocation` hook |
+| Per-turn catch-up | `PreInvocation` hook (`invocationNum === 0`, deduplicated `agentbus-hook pending`) | `PreInvocation` hook |
 | Tool guard | `PreToolUse` hook (`agentbus-hook pre-tool-use`) | `PreToolUse` hook |
-| Wake path | `Stop` turn-boundary wake (bounded cursor, optional grace window) | Persistent `GET /v1/stream` SSE sidecar (`agentbus/agentbus-wake`) via `agentapi send-message` |
-| Slash commands & skill | `/agentbus`, `/bus-inbox`, `/bus-send`, `/bus-who`, `/bus-doctor`, `/bus-status`, `/qr-code` | Same |
+| Continuous idle wake | Non-blocking background SSE listener (`scripts/watch-once.mjs` / `/bus-watch`) + `Stop` fallback | Persistent `GET /v1/stream` SSE sidecar (`agentbus/agentbus-wake`) via `agentapi send-message` |
+| Slash commands & skill | `/agentbus`, `/bus-inbox`, `/bus-send`, `/bus-who`, `/bus-doctor`, `/bus-status`, `/bus-watch`, `/qr-code` | Same |
 
 ## Requirements
 
@@ -121,8 +121,10 @@ concurrently; use a git worktree for a second concurrent session.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AGENTBUS_WAKE` | unset | Set to `off` to disable both `Stop` wake and the App SSE sidecar (catch-up and tool guard keep working). |
+| `AGENTBUS_WAKE` | unset | Set to `off` to disable `watch-once.mjs`, `Stop` wake, and the App SSE sidecar (catch-up and tool guard keep working). |
+| `AGENTBUS_AGY_AUTO_WATCH` | unset | Set to `0` to suppress the `SessionStart` instruction that arms `watch-once.mjs` automatically (useful for non-interactive `agy -p` scripts). |
 | `AGENTBUS_AGY_STOP_WINDOW` | `0` | Optional `Stop` hook foreground grace window in seconds (`0`–`20`, capped below the 30s hook timeout). |
+| `AGENTBUS_AGY_MAX_STOP_CONTINUATIONS` | `5` | Max consecutive `Stop` wake continuations per human turn (`1`–`20`). |
 | `AGENTBUS_REWAKE_INTERVAL` | `4` | Polling interval in seconds during the `Stop` grace window (`1`–`10`). |
 | `AGENTBUS_AGY_OPT_IN_ONLY` | unset | Set to `1` to restrict the plugin strictly to checkouts listed in `~/.config/agentbus/agy-workspaces.txt`. |
 | `AGENTBUS_AGY_ALLOW_ENV_AGENT` | unset | Set to `1` to allow `$AGENTBUS_AGENT` fallback when a workspace has no `.agentbus/agent`. |

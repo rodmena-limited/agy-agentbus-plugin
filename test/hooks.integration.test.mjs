@@ -353,6 +353,7 @@ describe("hooks integration (real hook.mjs process)", () => {
         terminationReason: "NO_TOOL_CALL",
         fullyIdle: true,
         continuationActive: true,
+        executionNum: 5,
       }),
       { decision: "stop" },
     );
@@ -397,9 +398,9 @@ describe("hooks integration (real hook.mjs process)", () => {
       { decision: "stop" },
     );
 
-    // Yields when sidecar lock is held by a live PID (this process):
+    // Yields when unified watcher lock is held by a live PID (this process):
     fx.updateFakeState({ watchCheckCode: 0, watchCheckBody: { holders: [] } });
-    const lockFile = join(fx.state, "sidecar-watch-builder-1.lock");
+    const lockFile = join(fx.state, "watch-builder-1.lock");
     writeFileSync(lockFile, `${process.pid}\n`);
     assert.deepEqual(
       fx.runHook("stop", {
@@ -421,10 +422,101 @@ describe("hooks integration (real hook.mjs process)", () => {
       terminationReason: "NO_TOOL_CALL",
       fullyIdle: true,
       continuationActive: false,
+      executionNum: 0,
     });
     assert.equal(wake.decision, "continue");
     assert.match(wake.reason, /01LIVE0001/);
     assert.match(wake.reason, /Please check build/);
+
+    // Log line was flushed synchronously before exit (Bug #3 regression).
+    const logText = readFileSync(join(fx.cfg, "agy-plugin.log"), "utf8");
+    assert.match(logText, /wake handed over 1 message\(s\), cursor 10/);
+
+    // Follow-up message arriving during continuationActive=true (executionNum=1)
+    // STILL wakes because cursor advances monotonically (Bug #1 & #2 regression)!
+    fx.updateFakeState({
+      inboxRows: [
+        { delivery_id: "01LIVE0001", subject: "Please check build", sender_display: "ci-bot", agent_seq: 10 },
+        { delivery_id: "01LIVE0002", subject: "Follow-up reply", sender_display: "bob", agent_seq: 11 },
+      ],
+    });
+    const wake2 = fx.runHook("stop", {
+      conversationId: "conv-s1",
+      rootConversationId: "conv-s1",
+      workspacePaths: [fx.ws],
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: true,
+      executionNum: 1,
+    });
+    assert.equal(wake2.decision, "continue");
+    assert.match(wake2.reason, /01LIVE0002/);
+    assert.doesNotMatch(wake2.reason, /01LIVE0001/);
+
+    // Same inbox with no newer seq stops cleanly (no infinite loop).
+    const done = fx.runHook("stop", {
+      conversationId: "conv-s1",
+      rootConversationId: "conv-s1",
+      workspacePaths: [fx.ws],
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: true,
+      executionNum: 2,
+    });
+    assert.deepEqual(done, { decision: "stop" });
+  });
+
+  it("suppresses Turn-1 PreInvocation duplicate after SessionStart and deduplicates unchanged pending across turns (Bug #4)", () => {
+    const fx = makeFixture({
+      fakeState: {
+        sessionStartText: "AgentBus: 2 unread message(s) for builder-1.",
+        pendingText: "AgentBus: 2 unread message(s) waiting.",
+      },
+    });
+    const start = fx.runHook("session-start", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+    });
+    assert.match(start.injectSteps[0].systemMessage.systemMessage, /2 unread message/);
+    assert.match(start.injectSteps[0].systemMessage.systemMessage, /watch-once\.mjs/);
+
+    // Immediate Turn-1 PreInvocation must NOT re-inject the same unread list.
+    const pre1 = fx.runHook("pre-invocation", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+      invocationNum: 0,
+    });
+    assert.deepEqual(pre1, {});
+
+    // Turn 2 with new pending injects once.
+    const pre2 = fx.runHook("pre-invocation", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+      invocationNum: 0,
+    });
+    assert.match(pre2.injectSteps[0].systemMessage.systemMessage, /2 unread message\(s\) waiting/);
+
+    // Turn 3 with IDENTICAL pending text does NOT spam trajectory again.
+    const pre3 = fx.runHook("pre-invocation", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+      invocationNum: 0,
+    });
+    assert.deepEqual(pre3, {});
+
+    // Turn 4 with CHANGED pending text DOES inject.
+    fx.updateFakeState({ pendingText: "AgentBus: 3 unread message(s) waiting." });
+    const pre4 = fx.runHook("pre-invocation", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+      invocationNum: 0,
+    });
+    assert.match(pre4.injectSteps[0].systemMessage.systemMessage, /3 unread message\(s\) waiting/);
   });
 
   it("status.mjs prints structured JSON and human summary (R11)", () => {
