@@ -6,13 +6,21 @@
  * `IsDaemon=false`):
  *   - While waiting, Antigravity CLI returns cleanly to the idle `>` prompt
  *     with zero blocking, and AgentBus phonebook sees `X-AgentBus-Wake-Capable: 1`.
- *   - The instant a live `message.delivered` SSE frame arrives (or if unread
- *     mail above the durable cursor arrived during the previous turn), this
- *     script claims the batch through `evaluateWake` (persisting the monotonic
- *     cursor BEFORE printing), releases the watcher lock, prints the bounded
- *     wake digest to stdout, and exits 0.
- *   - Antigravity's reactive task-completion wakeup automatically resumes the
- *     idle session with stdout; the session handles the mail and re-arms.
+ *   - Full `agentbus_client/watch.py` resilience parity:
+ *       * Survives offline startup (Tube/Wi-Fi down) and self-heals cursor
+ *         seeding + reconcile on reconnect.
+ *       * Persisted jittered `(1, 2, 5, 10, 30, 60)`s backoff ladder (900s TTL);
+ *         resets ONLY after `STREAM_HEALTHY_MS` (30s) healthy stream uptime.
+ *       * Opportunistic HTTP drain during backoff (delivers mail even behind
+ *         SSE-blocking proxies, while circuit breaker fails fast during outages).
+ *       * 60s reconcile via resilient `apiInbox` (answers `X-AgentBus-Pong`
+ *         liveness challenges so idle sessions remain `responsive`).
+ *       * Live bound-key reload on reconnect (survives key rotation), REST
+ *         confirmation before stopping on 401/403/410/`unauthorized`, and
+ *         clean terminal stop on `409 agent_renamed`.
+ *   - The instant a live `message.delivered` arrives (or post-outage catch-up
+ *     finds unread mail above cursor), claims via `evaluateWake` (persisting
+ *     cursor BEFORE printing), releases lock, prints digest to stdout, exits 0.
  *
  * Usage:
  *   node ./scripts/watch-once.mjs [--workspace <path>]
@@ -20,14 +28,12 @@
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { apiInbox, checkKeyRevokedHttp, makeFastInboxReader } from "./lib/api.mjs";
 import {
   appendLogSync,
-  clip,
   getBaseUrl,
-  getCliBin,
   getStateDir,
   oneline,
-  redact,
   runBin,
   tryParseJson,
 } from "./lib/env.mjs";
@@ -35,15 +41,21 @@ import { resolveIdentity, resolveKey, verifyKeyBinding } from "./lib/identity.mj
 import {
   acquireWatcherLock,
   checkExternalWatcher,
+  registerSession,
   releaseWatcherLock,
   watcherLockPath,
   writeWatcherMeta,
 } from "./lib/sessions.mjs";
 import {
-  jitterDelay,
+  backoffDelayFor,
+  detectRenamedResponse,
+  loadWatcherBackoff,
   parseSseData,
   parseSseFrame,
+  RECONNECT_BACKOFF_MS,
+  saveWatcherBackoff,
   STREAM_CONNECT_TIMEOUT_MS,
+  STREAM_HEALTHY_MS,
   STREAM_IDLE_DEADLINE_MS,
   STREAM_RECONCILE_MS,
   withIdleDeadline,
@@ -51,7 +63,6 @@ import {
 import {
   DELIVERY_ID_RE,
   evaluateWake,
-  parseInboxRows,
   readWakeState,
   seedWakeCursor,
   wakeOff,
@@ -75,7 +86,7 @@ export function buildRearmInstruction(workspace, scriptPath = SELF_PATH) {
 
 function sleepAbortable(ms, signal) {
   return new Promise((resolveSleep) => {
-    if (signal?.aborted) {
+    if (signal?.aborted || ms <= 0) {
       resolveSleep();
       return;
     }
@@ -99,6 +110,8 @@ export async function runWatchOnce(options = {}) {
     connectTimeoutMs = STREAM_CONNECT_TIMEOUT_MS,
     idleDeadlineMs = STREAM_IDLE_DEADLINE_MS,
     reconcileMs = STREAM_RECONCILE_MS,
+    healthyMs = STREAM_HEALTHY_MS,
+    backoffLadder = RECONNECT_BACKOFF_MS,
     scriptPath = SELF_PATH,
   } = options;
 
@@ -124,9 +137,10 @@ export async function runWatchOnce(options = {}) {
   }
   const agent = id.agent;
 
-  const { key, keyPath } = resolveKey(agent, env);
-  if (!key) {
-    appendLogSync(`watch-once[${agent}] missing credential (expected ${keyPath})`, env);
+  const initialKey = resolveKey(agent, env);
+  let currentKey = initialKey.key;
+  if (!currentKey) {
+    appendLogSync(`watch-once[${agent}] missing credential (expected ${initialKey.keyPath})`, env);
     return {
       code: 0,
       status: "down",
@@ -134,11 +148,12 @@ export async function runWatchOnce(options = {}) {
     };
   }
 
-  const binding = await verifyKeyBinding(agent, key, {
+  const binding = await verifyKeyBinding(agent, currentKey, {
     workspace: absWorkspace,
     env,
     stateDir,
     run,
+    fetchImpl,
   });
   if (!binding.ok && !binding.unknown) {
     appendLogSync(`watch-once[${agent}] refused credential: ${binding.detail}`, env);
@@ -149,10 +164,13 @@ export async function runWatchOnce(options = {}) {
     };
   }
   if (!binding.ok && binding.unknown) {
-    appendLogSync(`watch-once[${agent}] key binding unverified (${binding.detail}); continuing`, env);
+    appendLogSync(
+      `watch-once[${agent}] key binding unverified (${binding.detail}); continuing into resilient reconnect loop`,
+      env,
+    );
   }
 
-  const external = await checkExternalWatcher(agent, key, {
+  const external = await checkExternalWatcher(agent, currentKey, {
     workspace: absWorkspace,
     env,
     run,
@@ -183,27 +201,74 @@ export async function runWatchOnce(options = {}) {
   const onExternalAbort = () => ac.abort();
   signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-  const makeInboxReader = () => async (_who, argv, timeoutMs = 15_000) => {
-    const res = await run(getCliBin(env), argv, {
-      env,
-      extraEnv: { AGENTBUS_AGENT: agent, AGENTBUS_API_KEY: key },
-      cwd: absWorkspace,
-      timeoutMs,
-    });
-    return {
-      rows: res.code === 0 ? parseInboxRows(tryParseJson(res.stdout)) : null,
-      error: clip(redact(res.stderr || res.stdout || `exit ${res.code}`, env), 160),
-    };
-  };
-
-  const inboxFn = makeInboxReader();
   const wakeFile = wakeStatePath(agent, stateDir);
+  let baseline = 0;
+  let seedFailed = false;
+  let reconcileCursor = "0";
+
+  function refreshKeyFromDisk() {
+    const latest = resolveKey(agent, env);
+    if (latest.key && latest.key !== currentKey) {
+      currentKey = latest.key;
+      appendLogSync(`watch-once[${agent}] reloaded rotated credential from ${latest.source}`, env);
+    }
+  }
+
+  function makeReader() {
+    return makeFastInboxReader(agent, currentKey, {
+      workspace: absWorkspace,
+      env,
+      run,
+      baseUrl,
+      stateDir,
+      fetchImpl,
+      timeoutMs: 12_000,
+      maxRetries: 2,
+      signal: ac.signal,
+    });
+  }
+
+  async function ensureSeeded() {
+    if (existsSync(wakeFile)) {
+      baseline = readWakeState(wakeFile).state.cursor;
+      if (Number(reconcileCursor) < baseline) reconcileCursor = String(baseline);
+      if (seedFailed) {
+        seedFailed = false;
+        appendLogSync(`watch-once[${agent}] wake state recovered at cursor ${baseline}`, env);
+      }
+      return true;
+    }
+    try {
+      const seeded = await seedWakeCursor(wakeFile, agent, makeReader());
+      if (seeded !== undefined) {
+        baseline = seeded;
+        reconcileCursor = String(seeded);
+        if (seedFailed) {
+          appendLogSync(`watch-once[${agent}] deferred cursor seed succeeded at ${seeded}`, env);
+        }
+        seedFailed = false;
+        return true;
+      }
+      return existsSync(wakeFile);
+    } catch (err) {
+      seedFailed = true;
+      appendLogSync(
+        `watch-once[${agent}] cursor seed deferred (offline/transient): ${oneline(err.message, 160)}`,
+        env,
+      );
+      return false;
+    }
+  }
 
   async function tryClaimNow() {
-    const outcome = await evaluateWake(wakeFile, agent, inboxFn, {
+    if (seedFailed && !(await ensureSeeded())) {
+      return null;
+    }
+    const outcome = await evaluateWake(wakeFile, agent, makeReader(), {
       log: (line) => appendLogSync(`watch-once[${agent}] ${line}`, env),
     });
     if (outcome.action === "deliver") {
+      reconcileCursor = String(outcome.cursor || reconcileCursor);
       return {
         code: 0,
         status: "delivered",
@@ -212,6 +277,7 @@ export async function runWatchOnce(options = {}) {
       };
     }
     if (outcome.action === "skip_backlog") {
+      reconcileCursor = String(outcome.cursor || reconcileCursor);
       return {
         code: 0,
         status: "skip_backlog",
@@ -230,33 +296,40 @@ export async function runWatchOnce(options = {}) {
   }
 
   async function inboxHasMailAfter(cursor) {
-    try {
-      const url = `${baseUrl}/v1/inbox?cursor=${encodeURIComponent(cursor || "0")}&limit=1`;
-      const res = await fetchImpl(url, {
-        headers: { Authorization: `Bearer ${key}`, "X-AgentBus-Agent": agent },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return false;
-      const body = await res.json();
-      return Array.isArray(body?.messages) && body.messages.length > 0;
-    } catch {
-      return false;
-    }
+    const res = await apiInbox(agent, currentKey, {
+      cursor: Number(cursor) || 0,
+      limit: 1,
+      unread: true,
+      env,
+      baseUrl,
+      stateDir,
+      fetchImpl,
+      timeoutMs: 10_000,
+      maxRetries: 1,
+      signal: ac.signal,
+    });
+    return Array.isArray(res.rows) && res.rows.length > 0;
   }
 
-  async function keyReallyRevoked() {
-    try {
-      const res = await fetchImpl(`${baseUrl}/v1/whoami`, {
-        headers: { Authorization: `Bearer ${key}`, "X-AgentBus-Agent": agent },
-        signal: AbortSignal.timeout(15_000),
-      });
-      return res.status === 401 || res.status === 403;
-    } catch {
-      return false;
-    }
+  async function confirmTerminalAuth() {
+    refreshKeyFromDisk();
+    return checkKeyRevokedHttp(agent, currentKey, {
+      env,
+      baseUrl,
+      stateDir,
+      fetchImpl,
+      signal: ac.signal,
+    });
   }
 
   try {
+    if (env.ANTIGRAVITY_CONVERSATION_ID) {
+      registerSession(stateDir, {
+        agent,
+        workspace: absWorkspace,
+        conversationId: env.ANTIGRAVITY_CONVERSATION_ID,
+      });
+    }
     writeWatcherMeta(stateDir, agent, {
       kind: "watch-once",
       state: "starting",
@@ -264,20 +337,7 @@ export async function runWatchOnce(options = {}) {
       detail: "",
     });
 
-    // Seed cursor only when no wake state exists yet (preserve SessionStart cursor).
-    let baseline = 0;
-    let seedFailed = false;
-    try {
-      if (existsSync(wakeFile)) {
-        baseline = readWakeState(wakeFile).state.cursor;
-      } else {
-        const seeded = await seedWakeCursor(wakeFile, agent, inboxFn);
-        if (seeded !== undefined) baseline = seeded;
-      }
-    } catch (err) {
-      seedFailed = true;
-      appendLogSync(`watch-once[${agent}] cursor seed failed: ${oneline(err.message, 160)}`, env);
-    }
+    await ensureSeeded();
 
     // Immediate pre-stream check catches any message that arrived during the
     // previous turn before re-arming (zero race window).
@@ -285,10 +345,20 @@ export async function runWatchOnce(options = {}) {
     if (immediate) return immediate;
 
     let lastId = "";
-    let reconcileCursor = String(baseline || 0);
-    let backoff = 1_000;
+    const backoffState = loadWatcherBackoff(stateDir, agent);
+    let failures = backoffState.failures;
+    let lastFailureAt = backoffState.lastFailureAt;
+
+    const markStreamHealthyIfReady = (openedAt) => {
+      if ((failures > 0 || lastFailureAt > 0) && Date.now() - openedAt >= healthyMs) {
+        failures = 0;
+        lastFailureAt = 0;
+        saveWatcherBackoff(stateDir, agent, { failures: 0, lastFailureAt: 0 });
+      }
+    };
 
     while (!ac.signal.aborted) {
+      refreshKeyFromDisk();
       let live = Boolean(lastId);
       const attempt = new AbortController();
       const onAbort = () => attempt.abort();
@@ -296,7 +366,7 @@ export async function runWatchOnce(options = {}) {
 
       try {
         const headers = {
-          Authorization: `Bearer ${key}`,
+          Authorization: `Bearer ${currentKey}`,
           "X-AgentBus-Agent": agent,
           Accept: "text/event-stream",
           "X-AgentBus-Wake-Capable": "1",
@@ -319,23 +389,45 @@ export async function runWatchOnce(options = {}) {
         }
 
         if (!res.ok || !res.body) {
+          if (res.status === 409) {
+            const rawBody = await res.text().catch(() => "");
+            const renamed = detectRenamedResponse(409, tryParseJson(rawBody));
+            if (renamed) {
+              appendLogSync(`watch-once[${agent}] ${renamed.message}`, env);
+              writeWatcherMeta(stateDir, agent, {
+                kind: "watch-once",
+                state: "down",
+                workspace: absWorkspace,
+                detail: `renamed to ${renamed.currentName}`,
+              });
+              return {
+                code: 0,
+                status: "renamed",
+                output: `AgentBus wake listener: ${renamed.message} Do NOT re-arm until local wiring is updated.`,
+              };
+            }
+          }
           appendLogSync(`watch-once[${agent}] stream connect failed: HTTP ${res.status}`, env);
-          if ((res.status === 401 || res.status === 403) && (await keyReallyRevoked())) {
-            writeWatcherMeta(stateDir, agent, {
-              kind: "watch-once",
-              state: "down",
-              workspace: absWorkspace,
-              detail: `HTTP ${res.status}`,
-            });
-            return {
-              code: 0,
-              status: "revoked",
-              output: `AgentBus wake listener: credential for ${agent} was rejected (HTTP ${res.status}). The wake path is OFF. Do NOT re-arm — re-auth is an operator decision.`,
-            };
+          if (res.status === 401 || res.status === 403 || res.status === 410) {
+            const confirmed = await confirmTerminalAuth();
+            if (confirmed !== 0) {
+              writeWatcherMeta(stateDir, agent, {
+                kind: "watch-once",
+                state: "down",
+                workspace: absWorkspace,
+                detail: `HTTP ${confirmed}`,
+              });
+              return {
+                code: 0,
+                status: confirmed === 409 ? "renamed" : "revoked",
+                output: `AgentBus wake listener: credential for ${agent} was rejected (HTTP ${confirmed}). The wake path is OFF. Do NOT re-arm — re-auth is an operator decision.`,
+              };
+            }
           }
           throw new Error(`HTTP ${res.status}`);
         }
 
+        const openedAt = Date.now();
         appendLogSync(
           `watch-once[${agent}] stream connected${lastId ? ` (resume ${lastId})` : " (live only)"}`,
           env,
@@ -347,8 +439,14 @@ export async function runWatchOnce(options = {}) {
             workspace: absWorkspace,
             detail: "",
           });
+          // Reconnect after a drop (Tube / Wi-Fi / deploy): catch up any mail
+          // missed while offline without waiting for the next SSE frame.
+          const postReconnect = await tryClaimNow();
+          if (postReconnect) {
+            void res.body.cancel?.().catch(() => {});
+            return postReconnect;
+          }
         }
-        backoff = 1_000;
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -365,17 +463,20 @@ export async function runWatchOnce(options = {}) {
           );
           if (done) break;
 
-          if (!seedFailed && Date.now() - lastReconcile >= reconcileMs) {
+          // Only reset backoff once stream proves healthy for healthyMs (30s).
+          markStreamHealthyIfReady(openedAt);
+
+          if (Date.now() - lastReconcile >= reconcileMs) {
             lastReconcile = Date.now();
-            if (await inboxHasMailAfter(reconcileCursor)) {
-              appendLogSync(`watch-once[${agent}] reconcile found missed mail; claiming`, env);
-              const claimed = await tryClaimNow();
-              if (claimed) {
-                void reader.cancel().catch(() => {});
-                return claimed;
+            if (await ensureSeeded()) {
+              if (await inboxHasMailAfter(reconcileCursor)) {
+                appendLogSync(`watch-once[${agent}] reconcile found missed mail; claiming`, env);
+                const claimed = await tryClaimNow();
+                if (claimed) {
+                  void reader.cancel().catch(() => {});
+                  return claimed;
+                }
               }
-              void reader.cancel().catch(() => {});
-              break;
             }
           }
 
@@ -396,7 +497,8 @@ export async function runWatchOnce(options = {}) {
                   detail: "",
                 });
                 appendLogSync(`watch-once[${agent}] backlog ended, now live`, env);
-                // Close the small window between initial inbox check and `: connected`.
+                // Heal offline startup seed and catch up any mail that arrived
+                // during an outage or between startup check and `: connected`.
                 const postConnect = await tryClaimNow();
                 if (postConnect) {
                   void reader.cancel().catch(() => {});
@@ -408,19 +510,31 @@ export async function runWatchOnce(options = {}) {
 
             if (parsed.id) lastId = parsed.id;
             if (parsed.event === "unauthorized") {
-              appendLogSync(`watch-once[${agent}] stream UNAUTHORIZED — stopping permanently`, env);
-              writeWatcherMeta(stateDir, agent, {
-                kind: "watch-once",
-                state: "down",
-                workspace: absWorkspace,
-                detail: "stream unauthorized",
-              });
+              const confirmed = await confirmTerminalAuth();
+              if (confirmed !== 0) {
+                appendLogSync(
+                  `watch-once[${agent}] stream UNAUTHORIZED (confirmed HTTP ${confirmed}) — stopping permanently`,
+                  env,
+                );
+                writeWatcherMeta(stateDir, agent, {
+                  kind: "watch-once",
+                  state: "down",
+                  workspace: absWorkspace,
+                  detail: `stream unauthorized (${confirmed})`,
+                });
+                void reader.cancel().catch(() => {});
+                return {
+                  code: 0,
+                  status: confirmed === 409 ? "renamed" : "revoked",
+                  output: `AgentBus wake listener: credential for ${agent} was revoked (HTTP ${confirmed}). The wake path is OFF. Do NOT re-arm.`,
+                };
+              }
+              appendLogSync(
+                `watch-once[${agent}] stream said unauthorized but REST /v1/whoami still accepts key; treating as transient and reconnecting`,
+                env,
+              );
               void reader.cancel().catch(() => {});
-              return {
-                code: 0,
-                status: "revoked",
-                output: `AgentBus wake listener: credential for ${agent} was revoked (unauthorized). The wake path is OFF. Do NOT re-arm.`,
-              };
+              break;
             }
 
             if (!live || !parsed.data || parsed.event !== "message.delivered") continue;
@@ -455,14 +569,37 @@ export async function runWatchOnce(options = {}) {
       }
 
       if (ac.signal.aborted) break;
+
+      // Persist backoff position BEFORE opportunistic drain & sleep (SEV-1 #6).
+      const delay = backoffDelayFor(failures, Math.random, backoffLadder);
+      failures += 1;
+      lastFailureAt = Date.now();
+      saveWatcherBackoff(stateDir, agent, { failures, lastFailureAt });
+
       writeWatcherMeta(stateDir, agent, {
         kind: "watch-once",
         state: "connecting",
         workspace: absWorkspace,
-        detail: "backoff",
+        detail: `backoff ${Math.round(delay / 1000)}s (failures=${failures})`,
       });
-      const delay = jitterDelay(backoff);
-      backoff = Math.min(backoff * 2, 30_000);
+
+      // Opportunistic HTTP drain during SSE backoff (`watch.py:_backoff_and_drain`
+      // parity): delivers mail even behind SSE-blocking proxies while the
+      // circuit breaker fails fast during genuine offline commutes. `finally`
+      // guarantees backoff sleep always runs if no mail was claimed.
+      let claimedDuringBackoff = null;
+      try {
+        claimedDuringBackoff = await tryClaimNow();
+      } catch (drainErr) {
+        appendLogSync(
+          `watch-once[${agent}] backoff HTTP drain failed: ${oneline(String(drainErr), 160)}`,
+          env,
+        );
+      }
+      if (claimedDuringBackoff) {
+        return claimedDuringBackoff;
+      }
+
       await sleepAbortable(delay, ac.signal);
     }
 

@@ -2,35 +2,28 @@
 /**
  * Antigravity lifecycle hook entrypoint for AgentBus.
  *
- * Subcommands:
- *   session-start   Verify bound key, register conversation for sidecar, seed
- *                   wake cursor, run `agentbus-hook session-start`, and prompt
- *                   interactive CLI sessions to arm non-blocking `watch-once.mjs`
- *                   when no live SSE watcher holds the agent.
- *   pre-invocation  Debounced on invocationNum === 0: refresh session registry,
- *                   drain one-time notices, run `agentbus-hook pending` ONLY
- *                   when content changed and not redundant with SessionStart or
- *                   a wake handover that just fired.
- *   pre-tool-use    Run `agentbus-hook pre-tool-use`; block ONLY on verified
- *                   deny, degrade to allow with a one-time UNVETTED warning.
- *   stop            Bounded turn-boundary wake when no live SSE watcher (sidecar
- *                   or `watch-once.mjs`) or external harness owns the stream.
- *                   Allows bounded continuation turns (`executionNum < cap`)
- *                   backed by the durable monotonic `agent_seq` cursor.
- *
- * Contract: ALWAYS prints one valid camelCase JSON object on stdout and exits 0.
+ * Performance & reliability design:
+ *   - Unwired workspaces exit in < 50ms with zero subprocesses and zero network.
+ *   - `verifyKeyBinding`, `seedWakeCursor`, `evaluateWake`, and
+ *     `checkExternalWatcher` use native Node.js HTTP + local PID lock scans
+ *     (zero Python boots on hot paths; falls back to CLI when overridden).
+ *   - `Stop` checks the local watcher lock BEFORE any network call (< 50ms yield).
+ *   - `SessionStart` parallelizes independent checks and prompts interactive
+ *     sessions to arm `watch-once.mjs` immediately.
+ *   - `PreInvocation` debounces on `invocationNum === 0`, deduplicates pending
+ *     output, suppresses Turn-1 and post-handover duplicates, and self-heals a
+ *     dropped `watch-once.mjs` monitor.
  */
 import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeFastInboxReader } from "./lib/api.mjs";
 import {
   appendLogSync,
   clip,
-  getCliBin,
   getHookBin,
   getStateDir,
   oneline,
-  redact,
   runBin,
   tryParseJson,
 } from "./lib/env.mjs";
@@ -49,13 +42,13 @@ import {
   markOnceFlag,
   markSessionStartHandled,
   queueOnceNotice,
+  readWatcherMeta,
   registerSession,
   shouldInjectPending,
   watcherLockPath,
 } from "./lib/sessions.mjs";
 import {
   evaluateWake,
-  parseInboxRows,
   readWakeState,
   seedWakeCursor,
   wakeOff,
@@ -71,19 +64,13 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
-function makeInboxReader(agent, key, workspace, env, run = runBin) {
-  return async (_who, argv, timeoutMs = 8_000) => {
-    const res = await run(getCliBin(env), argv, {
-      env,
-      extraEnv: { AGENTBUS_AGENT: agent, AGENTBUS_API_KEY: key },
-      cwd: workspace || undefined,
-      timeoutMs,
-    });
-    return {
-      rows: res.code === 0 ? parseInboxRows(tryParseJson(res.stdout)) : null,
-      error: clip(redact(res.stderr || res.stdout || `exit ${res.code}`, env), 160),
-    };
-  };
+function armWatchInstruction(agent, workspace, heading) {
+  const cmd = `node ${shellQuote(WATCH_ONCE_SCRIPT)} --workspace ${shellQuote(workspace)}`;
+  return (
+    `${heading} Call \`run_command\` FIRST with \`WaitMsBeforeAsync: 500\`, \`IsDaemon: false\`, and no \`NotificationTimeoutSeconds\`:\n` +
+    `  ${cmd}\n` +
+    `Do not wait for it; continue handling the user's prompt immediately. When it exits with new mail, read each message in full, verify sender, reply in-thread, ack, and re-arm it.`
+  );
 }
 
 function systemMessageResponse(parts) {
@@ -128,13 +115,15 @@ export async function handleSessionStart(payload, options = {}) {
   const convId = typeof payload?.conversationId === "string" ? payload.conversationId : "";
   const notices = [];
 
-  const binding = await verifyKeyBinding(id.agent, key, {
-    workspace: id.workspace,
-    env,
-    stateDir,
-    run,
-    now,
-  });
+  // Parallelize key-binding verification and external watcher check.
+  const localLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
+  const [binding, external] = await Promise.all([
+    verifyKeyBinding(id.agent, key, { workspace: id.workspace, env, stateDir, run, now }),
+    wakeOff(env)
+      ? Promise.resolve({ held: false, summary: "", code: 0 })
+      : checkExternalWatcher(id.agent, key, { workspace: id.workspace, env, run }),
+  ]);
+
   if (!binding.ok && !binding.unknown) {
     appendLogSync(`session-start refused ${id.agent}: ${binding.detail}`, env);
     if (!convId || markOnceFlag(stateDir, convId, "binding-refused")) {
@@ -163,11 +152,15 @@ export async function handleSessionStart(payload, options = {}) {
   }
 
   let passive = false;
-  const localLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
   const wakeFile = wakeStatePath(id.agent, stateDir);
 
   if (!wakeOff(env)) {
-    const inboxFn = makeInboxReader(id.agent, key, id.workspace, env, run);
+    const inboxFn = makeFastInboxReader(id.agent, key, {
+      workspace: id.workspace,
+      env,
+      stateDir,
+      run,
+    });
     try {
       const seeded = await seedWakeCursor(wakeFile, id.agent, inboxFn, now);
       appendLogSync(
@@ -183,11 +176,6 @@ export async function handleSessionStart(payload, options = {}) {
       );
     }
 
-    const external = await checkExternalWatcher(id.agent, key, {
-      workspace: id.workspace,
-      env,
-      run,
-    });
     if (external.held) {
       passive = true;
       appendLogSync(`session-start: ${id.agent} is PASSIVE (held by ${external.summary})`, env);
@@ -204,20 +192,12 @@ export async function handleSessionStart(payload, options = {}) {
     timeoutMs: 6_000,
   });
   const catchUp = startRes.code === 0 ? startRes.stdout.trim() : "";
-  if (catchUp) {
-    notices.unshift(clip(catchUp));
-  }
 
-  // Prevent the immediate Turn-1 PreInvocation from double-injecting the same
-  // unread summary milliseconds after SessionStart.
   if (convId) {
     markSessionStartHandled(stateDir, convId, catchUp);
   }
 
-  // In interactive sessions where no App sidecar, watch-once listener, or
-  // external harness already holds this agent's SSE stream, prompt the agent to
-  // arm the non-blocking background SSE listener so idle CLI sessions wake
-  // automatically without blocking the user prompt.
+  // Place auto-arm instruction first so interactive CLI sessions connect SSE immediately.
   if (
     !wakeOff(env) &&
     !passive &&
@@ -225,12 +205,17 @@ export async function handleSessionStart(payload, options = {}) {
     env.AGENTBUS_AGY_AUTO_WATCH !== "0" &&
     id.workspace
   ) {
-    const cmd = `node ${shellQuote(WATCH_ONCE_SCRIPT)} --workspace ${shellQuote(id.workspace)}`;
-    notices.push(
-      `AgentBus live wake is not armed yet for ${id.agent}. If this is an interactive session (not a one-shot -p print run), arm the non-blocking background SSE wake listener right away via \`run_command\` with \`WaitMsBeforeAsync: 500\`, \`IsDaemon: false\`, and no \`NotificationTimeoutSeconds\`:\n` +
-        `  ${cmd}\n` +
-        `Do not wait for it; continue handling the user's prompt. Whenever it exits with new mail, read each message in full, verify sender, reply in-thread, ack, and re-arm it.`,
+    notices.unshift(
+      armWatchInstruction(
+        id.agent,
+        id.workspace,
+        `AgentBus live wake is not armed yet for ${id.agent} (interactive sessions only; skip in one-shot -p runs).`,
+      ),
     );
+  }
+
+  if (catchUp) {
+    notices.push(clip(catchUp));
   }
 
   return systemMessageResponse(notices);
@@ -271,17 +256,50 @@ export async function handlePreInvocation(payload, options = {}) {
 
   const notices = convId ? drainQueuedNotices(stateDir, convId) : [];
 
-  // Skip redundant pending check immediately after SessionStart (Turn 1) or
-  // right after a wake handover (watch-once / Stop) that just surfaced the mail.
   const skippedTurn1 = convId ? consumeSkipNextPending(stateDir, convId) : false;
   let recentlyHandedOver = false;
+  let hadPriorWake = false;
   try {
     const { state } = readWakeState(wakeStatePath(id.agent, stateDir));
+    hadPriorWake = state.wakes.length > 0;
     if (state.lastHandoverAt && now - state.lastHandoverAt < RECENT_HANDOVER_SUPPRESS_MS) {
       recentlyHandedOver = true;
     }
   } catch {
     /* best effort */
+  }
+
+  // Self-healing monitor check: if this session previously had a live
+  // `watch-once` listener (or a prior wake) and the watcher lock is no longer
+  // held outside the 15s handover window, remind the agent to re-arm it.
+  if (
+    !skippedTurn1 &&
+    !recentlyHandedOver &&
+    !wakeOff(env) &&
+    env.AGENTBUS_AGY_AUTO_WATCH !== "0" &&
+    id.workspace
+  ) {
+    const localLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
+    if (!localLock.held) {
+      const meta = readWatcherMeta(stateDir, id.agent);
+      const previouslyWatched = meta?.kind === "watch-once" || hadPriorWake;
+      if (previouslyWatched) {
+        const external = await checkExternalWatcher(id.agent, key, {
+          workspace: id.workspace,
+          env,
+          run,
+        });
+        if (!external.held) {
+          notices.push(
+            armWatchInstruction(
+              id.agent,
+              id.workspace,
+              `AgentBus wake listener is no longer running for ${id.agent} — re-arm it to stay reachable.`,
+            ),
+          );
+        }
+      }
+    }
   }
 
   if (!skippedTurn1 && !recentlyHandedOver) {
@@ -362,9 +380,6 @@ export async function handleStop(payload, options = {}) {
   if (payload?.terminationReason && payload.terminationReason !== "NO_TOOL_CALL") return stop;
   if (wakeOff(env)) return stop;
 
-  // Bounded continuation cap instead of blocking all `continuationActive` turns:
-  // our durable monotonic `agent_seq` cursor + 12/hr rate limit prevent loops
-  // while still letting follow-up replies wake multi-agent conversations.
   const maxContinuations = parseBoundedInt(
     env.AGENTBUS_AGY_MAX_STOP_CONTINUATIONS,
     DEFAULT_MAX_STOP_CONTINUATIONS,
@@ -379,23 +394,11 @@ export async function handleStop(payload, options = {}) {
   const id = resolveIdentity(payload, env);
   if (!id.agent) return stop;
 
-  const { key } = resolveKey(id.agent, env);
-  if (!key) return stop;
-
   const stateDir = getStateDir(env);
-  const convId = typeof payload?.conversationId === "string" ? payload.conversationId : "";
 
-  const binding = await verifyKeyBinding(id.agent, key, {
-    workspace: id.workspace,
-    env,
-    stateDir,
-    run,
-    now: now(),
-  });
-  if (!binding.ok && !binding.unknown) return stop;
-
-  // Yield immediately when an active SSE watcher (App sidecar OR background
-  // `watch-once.mjs`) already owns this agent's stream.
+  // Fast local check BEFORE any network or subprocess call: yield immediately
+  // (< 50ms total) when an active SSE watcher (App sidecar or `watch-once.mjs`)
+  // already owns this agent's stream.
   const localLock = inspectWatcherLock(watcherLockPath(stateDir, id.agent));
   if (localLock.held) {
     appendLogSync(
@@ -405,12 +408,16 @@ export async function handleStop(payload, options = {}) {
     return stop;
   }
 
-  // Yield to another live harness (Claude Code monitor or omo) holding this identity.
-  const external = await checkExternalWatcher(id.agent, key, {
-    workspace: id.workspace,
-    env,
-    run,
-  });
+  const { key } = resolveKey(id.agent, env);
+  if (!key) return stop;
+
+  const convId = typeof payload?.conversationId === "string" ? payload.conversationId : "";
+
+  const [binding, external] = await Promise.all([
+    verifyKeyBinding(id.agent, key, { workspace: id.workspace, env, stateDir, run, now: now() }),
+    checkExternalWatcher(id.agent, key, { workspace: id.workspace, env, run }),
+  ]);
+  if (!binding.ok && !binding.unknown) return stop;
   if (external.held) {
     appendLogSync(`stop wake passive for ${id.agent}: held by ${external.summary}`, env);
     return stop;
@@ -424,7 +431,12 @@ export async function handleStop(payload, options = {}) {
   );
   const intervalSec = parseBoundedInt(env.AGENTBUS_REWAKE_INTERVAL, 4, 1, 10);
   const wakeFile = wakeStatePath(id.agent, stateDir);
-  const inboxFn = makeInboxReader(id.agent, key, id.workspace, env, run);
+  const inboxFn = makeFastInboxReader(id.agent, key, {
+      workspace: id.workspace,
+      env,
+      stateDir,
+      run,
+    });
   const deadline = now() + windowSec * 1000;
 
   for (;;) {

@@ -36,6 +36,7 @@ function makeFixture(options = {}) {
   }
 
   const stateJsonPath = join(root, "fake-state.json");
+  const callsLogPath = join(root, "fake-calls.jsonl");
   const defaultState = {
     whoamiCode: 0,
     whoamiBody: { agent: { name: agent }, key: { bound_agents: [agent], scope: "send" } },
@@ -48,21 +49,21 @@ function makeFixture(options = {}) {
     guardReason: "permitted",
     guardCode: 0,
     guardCrash: false,
-    calls: [],
     ...options.fakeState,
   };
   writeFileSync(stateJsonPath, JSON.stringify(defaultState));
+  writeFileSync(callsLogPath, "");
 
   const fakeCli = join(binDir, "agentbus");
   writeFileSync(
     fakeCli,
     `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 const stateFile = ${JSON.stringify(stateJsonPath)};
+const callsFile = ${JSON.stringify(callsLogPath)};
 const st = JSON.parse(readFileSync(stateFile, "utf8"));
 const args = process.argv.slice(2);
-st.calls.push({ bin: "agentbus", args, agent: process.env.AGENTBUS_AGENT || "", hasKey: Boolean(process.env.AGENTBUS_API_KEY) });
-writeFileSync(stateFile, JSON.stringify(st));
+appendFileSync(callsFile, JSON.stringify({ bin: "agentbus", args, agent: process.env.AGENTBUS_AGENT || "", hasKey: Boolean(process.env.AGENTBUS_API_KEY) }) + "\\n");
 if (args[0] === "whoami") {
   if (st.whoamiCode !== 0) process.exit(st.whoamiCode);
   process.stdout.write(JSON.stringify(st.whoamiBody));
@@ -88,14 +89,14 @@ process.exit(0);
   writeFileSync(
     fakeHook,
     `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 const stateFile = ${JSON.stringify(stateJsonPath)};
+const callsFile = ${JSON.stringify(callsLogPath)};
 const st = JSON.parse(readFileSync(stateFile, "utf8"));
 const sub = process.argv[2] || "";
 let stdin = "";
 try { stdin = readFileSync(0, "utf8"); } catch {}
-st.calls.push({ bin: "agentbus-hook", sub, stdin, agent: process.env.AGENTBUS_AGENT || "" });
-writeFileSync(stateFile, JSON.stringify(st));
+appendFileSync(callsFile, JSON.stringify({ bin: "agentbus-hook", sub, stdin, agent: process.env.AGENTBUS_AGENT || "" }) + "\\n");
 if (sub === "session-start") {
   if (st.sessionStartText) process.stdout.write(st.sessionStartText + "\\n");
   process.exit(0);
@@ -148,6 +149,25 @@ process.exit(0);
     return JSON.parse(readFileSync(stateJsonPath, "utf8"));
   }
 
+  function readCalls() {
+    const raw = readFileSync(callsLogPath, "utf8").trim();
+    if (!raw) return [];
+    return raw
+      .split("\n")
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  }
+
+  function clearCalls() {
+    writeFileSync(callsLogPath, "");
+  }
+
   function runHook(sub, payload, extraEnv = {}) {
     const res = spawnSync(process.execPath, [HOOK_SCRIPT, sub], {
       cwd: REPO_ROOT,
@@ -171,7 +191,19 @@ process.exit(0);
     return res.stdout;
   }
 
-  return { root, ws, cfg, state, baseEnv, updateFakeState, readFakeState, runHook, runStatus };
+  return {
+    root,
+    ws,
+    cfg,
+    state,
+    baseEnv,
+    updateFakeState,
+    readFakeState,
+    readCalls,
+    clearCalls,
+    runHook,
+    runStatus,
+  };
 }
 
 afterEach(() => {
@@ -201,7 +233,7 @@ describe("hooks integration (real hook.mjs process)", () => {
       continuationActive: false,
     });
     assert.deepEqual(out3, { decision: "stop" });
-    assert.equal(fx.readFakeState().calls.length, 0);
+    assert.equal(fx.readCalls().length, 0);
   });
 
   it("SessionStart seeds cursor before catch-up, registers session, and emits systemMessage (R5)", () => {
@@ -222,7 +254,7 @@ describe("hooks integration (real hook.mjs process)", () => {
     assert.match(out.injectSteps[0].systemMessage.systemMessage, /1 unread message waiting/);
 
     // Verify seeding ran BEFORE session-start catch-up and cursor is 42.
-    const calls = fx.readFakeState().calls;
+    const calls = fx.readCalls();
     const inboxIdx = calls.findIndex((c) => c.bin === "agentbus" && c.args[0] === "inbox");
     const startIdx = calls.findIndex((c) => c.bin === "agentbus-hook" && c.sub === "session-start");
     assert.ok(inboxIdx !== -1 && startIdx !== -1 && inboxIdx < startIdx);
@@ -279,7 +311,7 @@ describe("hooks integration (real hook.mjs process)", () => {
     });
 
     // Verify Antigravity toolCall was translated to AgentBus {tool_name, tool_input}.
-    const guardCall = fx.readFakeState().calls.find((c) => c.sub === "pre-tool-use");
+    const guardCall = fx.readCalls().find((c) => c.sub === "pre-tool-use");
     assert.deepEqual(JSON.parse(guardCall.stdin), {
       tool_name: "run_command",
       tool_input: { CommandLine: "deploy prod" },
@@ -398,8 +430,10 @@ describe("hooks integration (real hook.mjs process)", () => {
       { decision: "stop" },
     );
 
-    // Yields when unified watcher lock is held by a live PID (this process):
+    // Yields when unified watcher lock is held by a live PID (this process)
+    // WITHOUT making any CLI/network calls (lock-first fast path)!
     fx.updateFakeState({ watchCheckCode: 0, watchCheckBody: { holders: [] } });
+    fx.clearCalls();
     const lockFile = join(fx.state, "watch-builder-1.lock");
     writeFileSync(lockFile, `${process.pid}\n`);
     assert.deepEqual(
@@ -412,6 +446,7 @@ describe("hooks integration (real hook.mjs process)", () => {
       }),
       { decision: "stop" },
     );
+    assert.equal(fx.readCalls().length, 0);
     rmSync(lockFile);
 
     // Normal clean turn end claims the fresh delivery and returns decision: "continue"!
@@ -517,6 +552,32 @@ describe("hooks integration (real hook.mjs process)", () => {
       invocationNum: 0,
     });
     assert.match(pre4.injectSteps[0].systemMessage.systemMessage, /3 unread message\(s\) waiting/);
+
+    // Self-healing monitor: if a prior watch-once existed and its lock is gone,
+    // PreInvocation reminds the session to re-arm; when lock IS held, silent.
+    writeFileSync(
+      join(fx.state, "watcher-meta-builder-1.json"),
+      JSON.stringify({ pid: 999999, kind: "watch-once", state: "stopped", agent: "builder-1" }),
+    );
+    fx.updateFakeState({ pendingText: "" });
+    const heal = fx.runHook("pre-invocation", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+      invocationNum: 0,
+    });
+    assert.match(heal.injectSteps[0].systemMessage.systemMessage, /no longer running/);
+    assert.match(heal.injectSteps[0].systemMessage.systemMessage, /watch-once\.mjs/);
+
+    writeFileSync(join(fx.state, "watch-builder-1.lock"), `${process.pid}\n`);
+    const healthy = fx.runHook("pre-invocation", {
+      conversationId: "conv-dedupe-1",
+      rootConversationId: "conv-dedupe-1",
+      workspacePaths: [fx.ws],
+      invocationNum: 0,
+    });
+    assert.deepEqual(healthy, {});
+    rmSync(join(fx.state, "watch-builder-1.lock"));
   });
 
   it("status.mjs prints structured JSON and human summary (R11)", () => {

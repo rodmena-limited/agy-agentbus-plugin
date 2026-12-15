@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { apiWhoami, useNativeHttp } from "./api.mjs";
 import { getCliBin, getConfigDir, runBin, tryParseJson } from "./env.mjs";
 
 /** Strict allowlist matching agentbus_client `bound_env_filename` (REG-8d). */
@@ -347,6 +348,7 @@ export async function verifyKeyBinding(agent, key, options = {}) {
     env = process.env,
     stateDir = "",
     run = runBin,
+    fetchImpl = globalThis.fetch,
     now = Date.now(),
   } = options;
 
@@ -362,13 +364,44 @@ export async function verifyKeyBinding(agent, key, options = {}) {
     }
   }
 
-  const res = await run(getCliBin(env), ["whoami", "--json"], {
-    env,
-    extraEnv: { AGENTBUS_AGENT: agent, AGENTBUS_API_KEY: key },
-    cwd: workspace || undefined,
-    timeoutMs: 8_000,
-  });
-  const verdict = keyBindingVerdict(tryParseJson(res.stdout), res.code, agent);
+  let verdict;
+  if (useNativeHttp(env, run)) {
+    const res = await apiWhoami(agent, key, {
+      env,
+      stateDir: stateDir || undefined,
+      fetchImpl,
+      timeoutMs: 8_000,
+    });
+    if (res.renamed) {
+      verdict = {
+        ok: false,
+        unknown: false,
+        detail: res.renamed.message,
+      };
+    } else if (res.status === 401 || res.status === 403 || res.status === 410) {
+      verdict = {
+        ok: false,
+        unknown: false,
+        detail: `credential rejected by /v1/whoami (HTTP ${res.status})`,
+      };
+    } else if (!res.ok) {
+      verdict = {
+        ok: false,
+        unknown: true,
+        detail: res.status ? `whoami HTTP ${res.status}` : res.circuitOpen ? "whoami circuit open (offline)" : "whoami unreachable",
+      };
+    } else {
+      verdict = keyBindingVerdict(res.body, 0, agent);
+    }
+  } else {
+    const res = await run(getCliBin(env), ["whoami", "--json"], {
+      env,
+      extraEnv: { AGENTBUS_AGENT: agent, AGENTBUS_API_KEY: key },
+      cwd: workspace || undefined,
+      timeoutMs: 8_000,
+    });
+    verdict = keyBindingVerdict(tryParseJson(res.stdout), res.code, agent);
+  }
 
   if (cacheFile && ttlMs > 0 && !verdict.unknown) {
     const cache = readBindingCache(cacheFile);

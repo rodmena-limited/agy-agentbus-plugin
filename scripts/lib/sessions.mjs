@@ -4,10 +4,11 @@
  * coordination with other harnesses (Claude Code, omo).
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { link, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { getCliBin, oneline, runBin, tryParseJson } from "./env.mjs";
+import { useNativeHttp } from "./api.mjs";
+import { getCliBin, getConfigDir, oneline, runBin, tryParseJson } from "./env.mjs";
 
 export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -319,14 +320,57 @@ export async function releaseWatcherLock(lockPath) {
   }
 }
 
+const MONITOR_UUID_RE =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json\.pid$/;
+
 /**
- * Ask `agentbus watch-check --json --agent <agent>` whether another live
- * session (Claude Code monitor or omo) already owns the wake stream for `agent`.
- * Only live session/omo holders count — a detached daemon or unverified error
- * does not deafen this session.
+ * Fast local filesystem scan for external live watchers (`omo` and Claude Code
+ * session monitors) matching `agentbus watch-check` in < 1ms with zero Python
+ * subprocess overhead.
+ */
+export function scanLocalExternalWatchers(agent, env = process.env) {
+  const cfgDir = getConfigDir(env);
+  const holders = [];
+
+  // 1. omo lock: ~/.config/agentbus/omo-watch-<agent>.lock
+  const omoLock = join(cfgDir, `omo-watch-${agent}.lock`);
+  const omo = inspectWatcherLock(omoLock);
+  if (omo.held) {
+    holders.push(`omo (pid ${omo.pid})`);
+  }
+
+  // 2. Claude Code session monitor PIDs: ~/.config/agentbus/watchers/<agent>-monitor-<agent>-<uuid>.json.pid
+  const watchersDir = join(cfgDir, "watchers");
+  try {
+    const prefix = `${agent}-monitor-${agent}-`;
+    for (const name of readdirSync(watchersDir)) {
+      if (!name.startsWith(prefix) || !MONITOR_UUID_RE.test(name)) continue;
+      const info = inspectWatcherLock(join(watchersDir, name));
+      if (info.held) {
+        holders.push(`session_monitor (pid ${info.pid})`);
+      }
+    }
+  } catch {
+    /* watchers dir absent or unreadable */
+  }
+
+  return holders.length > 0
+    ? { held: true, summary: holders.join(", "), code: 4 }
+    : { held: false, summary: "", code: 0 };
+}
+
+/**
+ * Determine whether another live session (Claude Code monitor or omo) already
+ * owns the wake stream for `agent`. Uses the <1ms local lock scan in production,
+ * falling back to `agentbus watch-check` when `AGENTBUS_BIN` or `run` is overridden.
  */
 export async function checkExternalWatcher(agent, key, options = {}) {
   const { workspace = "", env = process.env, run = runBin } = options;
+
+  if (useNativeHttp(env, run)) {
+    return scanLocalExternalWatchers(agent, env);
+  }
+
   const res = await run(getCliBin(env), ["watch-check", "--json", "--agent", agent], {
     env,
     extraEnv: { AGENTBUS_AGENT: agent, AGENTBUS_API_KEY: key },

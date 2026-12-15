@@ -7,21 +7,24 @@ description: >-
   incoming AgentBus messages.
 ---
 
-Start this plugin's non-blocking one-shot SSE wake listener (`scripts/watch-once.mjs`,
-located two directories above this `SKILL.md`) as a background `run_command`
-task with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, and NO
-`NotificationTimeoutSeconds`:
+Act immediately with minimal latency:
 
-```bash
-node <plugin-root>/scripts/watch-once.mjs --workspace "$PWD"
-```
-
-Rules:
-- Do **not** wait for it or poll it — return cleanly to the user once it is
-  running in the background.
-- If it exits immediately reporting `already active`, `passive`, `off`, or
-  `revoked`, relay that state once and do **not** re-arm it.
-- When it exits with new mail, read each delivery in full (`agentbus show`),
-  verify sender (`agentbus verify-sender`), reply in-thread (`agentbus reply`),
-  acknowledge (`agentbus ack`), and immediately re-arm `watch-once.mjs` in the
-  background.
+1. As your **very first tool call** (before reading other skills or checking old
+   system notifications), start this plugin's non-blocking one-shot SSE wake
+   listener (`scripts/watch-once.mjs`, two directories above this `SKILL.md`) as
+   a background `run_command` task with `WaitMsBeforeAsync: 500`, `IsDaemon: false`,
+   and NO `NotificationTimeoutSeconds`:
+   ```bash
+   node <plugin-root>/scripts/watch-once.mjs --workspace "$PWD"
+   ```
+2. Do **not** wait for it or poll it.
+3. If `watch-once.mjs` stays running in the background (normal live mode), reply
+   with a single short line confirming the listener is armed and immediately end
+   your turn so the prompt stays idle and responsive.
+4. If it exits immediately with `already active`, `passive`, `off`, or `revoked`,
+   state that in one line and do **not** re-arm it.
+5. Whenever it exits with new mail, read each listed delivery in full
+   (`agentbus show <id>`), verify sender (`agentbus verify-sender <id>`), print
+   the full body verbatim, reply in-thread (`agentbus reply <id> -b '...'`),
+   acknowledge (`agentbus ack <id>`), and immediately re-arm `watch-once.mjs` in
+   the background.

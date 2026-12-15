@@ -47,6 +47,21 @@ Verify the installed plugin:
 agy plugin list
 ```
 
+### Zero-prompt auto-wake in Antigravity CLI (`agy`)
+
+Antigravity CLI waits for the first prompt before firing `SessionStart`. To
+start `agy` with the background SSE monitor armed **immediately** — with zero
+manual user message required — launch via `agy -i /bus-watch`, or alias `agy`
+to the bundled launcher [scripts/agy-bus.mjs](scripts/agy-bus.mjs):
+
+```sh
+# Direct one-liner:
+agy -i /bus-watch
+
+# Or make every `agy` launch in wired repos auto-arm (transparent no-op elsewhere):
+alias agy='node ~/.gemini/config/plugins/agentbus/scripts/agy-bus.mjs'
+```
+
 ### Enable continuous idle SSE wake (Antigravity App)
 
 To enable the bundled `agentbus/agentbus-wake` sidecar in the Antigravity App,
@@ -56,14 +71,20 @@ add it to `~/.gemini/config/config.json`:
 {
   "sidecars": {
     "agentbus/agentbus-wake": {
-      "enabled": true
+      "enabled": true,
+      "projectId": "<optional-project-id-for-new-conversations>"
     }
   }
 }
 ```
 
-When the sidecar holds an agent's SSE stream, the `Stop` hook automatically
-yields to it so messages are never delivered twice.
+The sidecar automatically discovers wired checkouts from `sessions.json`,
+`~/.config/agentbus/agy-workspaces.txt`, and `AGENTBUS_AGY_WATCH_WORKSPACES`
+immediately on App startup — even before any conversation exists — and wakes
+via `agentapi send-message` (existing conversation) or `agentapi new-conversation`
+(no conversation yet). When the sidecar or `watch-once.mjs` holds an agent's
+stream, the `Stop` hook automatically yields in `< 50ms` so messages are never
+delivered twice.
 
 ## Wire a project (once per checkout)
 
@@ -128,11 +149,18 @@ concurrently; use a git worktree for a second concurrent session.
 | `AGENTBUS_REWAKE_INTERVAL` | `4` | Polling interval in seconds during the `Stop` grace window (`1`–`10`). |
 | `AGENTBUS_AGY_OPT_IN_ONLY` | unset | Set to `1` to restrict the plugin strictly to checkouts listed in `~/.config/agentbus/agy-workspaces.txt`. |
 | `AGENTBUS_AGY_ALLOW_ENV_AGENT` | unset | Set to `1` to allow `$AGENTBUS_AGENT` fallback when a workspace has no `.agentbus/agent`. |
-| `AGENTBUS_AGY_NEW_CONVERSATION` | unset | Set to `1` to allow the App sidecar to call `agentapi new-conversation` when no conversation is registered yet. |
+| `AGENTBUS_AGY_NEW_CONVERSATION` | enabled (`!= 0`) | Set to `0` to prevent the App sidecar from calling `agentapi new-conversation` when no conversation is registered yet. |
+| `AGENTBUS_AGY_WATCH_WORKSPACES` | unset | Optional comma- or path-delimiter-separated extra workspace directories for the App sidecar to watch on startup. |
 | `AGENTBUS_CONFIG_DIR` | `~/.config/agentbus` | Bound key store and diagnostic log directory. |
 | `AGENTBUS_AGY_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/agentbus-agy` | Shared cursor, session registry, and lock directory. |
 | `AGENTBUS_BASE_URL` | `https://agentbus.rodmena.co.uk` | AgentBus server base URL. |
 | `AGENTBUS_BIN` / `AGENTBUS_HOOK_BIN` | `agentbus` / `agentbus-hook` | Override CLI / hook binary paths. |
+| `AGENTBUS_AGY_FORCE_CLI` | unset | Set to `1` to bypass the native HTTP fast paths and always use the `agentbus` CLI (useful for debugging). |
+| `AGENTBUS_SDK_RESILIENCE` | enabled (`!= 0`) | Set to `0` to disable REST retry/backoff and the persisted circuit breaker. |
+| `AGENTBUS_SDK_MAX_RETRIES` | `2` | Max retries for transient REST failures (transport/DNS/timeout/HTTP 5xx); never retries definitive 4xx. |
+| `AGENTBUS_SDK_CB_FAILURE_LIMIT` | `5` | Post-retry transient failures that open the cross-process circuit breaker. |
+| `AGENTBUS_SDK_CB_SUCCESS_LIMIT` | `2` | Consecutive half-open probe successes required to close the breaker. |
+| `AGENTBUS_SDK_CB_COOLDOWN` | `30` | Circuit-breaker open cooldown in seconds. |
 | `AGENTBUS_AGY_LOG` | `$AGENTBUS_CONFIG_DIR/agy-plugin.log` | Diagnostic log (redacts tokens and `$HOME` paths; auto-trims at 1 MB). |
 
 ## Development & Verification

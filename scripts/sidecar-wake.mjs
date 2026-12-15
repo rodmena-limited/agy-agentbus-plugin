@@ -2,38 +2,39 @@
 /**
  * Persistent SSE wake sidecar for Antigravity App (`sidecars/agentbus-wake`).
  *
- * Watches `<stateDir>/sessions.json` (written by SessionStart / PreInvocation
- * hooks) plus optional explicit env overrides (`AGENTBUS_AGENT` +
- * `AGENTBUS_AGY_CONVERSATION_ID`). For each active wired agent, holds a single
- * persistent `GET /v1/stream` SSE connection and wakes the registered
- * conversation via `agentapi send-message <conversationId> <digest>`.
+ * Watches `<stateDir>/sessions.json`, `~/.config/agentbus/agy-workspaces.txt`,
+ * `AGENTBUS_AGY_WATCH_WORKSPACES`, and optional explicit env overrides. For
+ * each wired agent, holds a single persistent `GET /v1/stream` SSE connection
+ * and wakes the conversation via `agentapi send-message` or `new-conversation`.
  *
- * Protocol parity with `opencode-agentbus` and `agentbus-omo-plugin`:
- *   - Backlog frames before `: connected` never wake.
- *   - 20s connect deadline, 60s idle deadline, 60s inbox reconcile.
- *   - Jittered exponential backoff (+/-15%, capped at 30s).
- *   - Confirmed 401/403 (double-checked via REST `/v1/whoami`) or SSE
- *     `event: unauthorized` stops watching that agent permanently.
- *   - Exclusive watcher lock + `agentbus watch-check` prevent duplicate streams.
- *   - Bounded, restart-safe `evaluateWake` persists cursor BEFORE delivery.
+ * Full resilience parity with `agentbus_client/watch.py`:
+ *   - Backlog frames before `: connected` never wake; post-outage catch-up
+ *     runs on `: connected` / reconnect so mail arriving while offline wakes.
+ *   - Offline startup self-heals cursor seeding (`seedFailed` recovers cleanly).
+ *   - Persisted jittered `(1, 2, 5, 10, 30, 60)`s backoff ladder (900s TTL);
+ *     resets ONLY after `STREAM_HEALTHY_MS` (30s) healthy stream uptime.
+ *   - Opportunistic HTTP drain during SSE backoff (`try/finally` sleep).
+ *   - 60s reconcile via resilient `apiInbox` (answers `X-AgentBus-Pong` so
+ *     idle App sessions remain `responsive`).
+ *   - Live bound-key reload on reconnect, REST-confirmed 401/403/410/`unauthorized`
+ *     permanent stop, and `409 agent_renamed` terminal handling.
  */
-import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { apiInbox, checkKeyRevokedHttp, makeFastInboxReader } from "./lib/api.mjs";
 import {
   appendLog,
-  clip,
   getAgentApiBin,
   getBaseUrl,
-  getCliBin,
+  getConfigDir,
   getStateDir,
   oneline,
   PLUGIN_VERSION,
-  redact,
   runBin,
   tryParseJson,
 } from "./lib/env.mjs";
-import { isValidAgentName, resolveKey, verifyKeyBinding } from "./lib/identity.mjs";
+import { findDeclaredAgent, isValidAgentName, resolveKey, verifyKeyBinding } from "./lib/identity.mjs";
 import {
   acquireWatcherLock,
   checkExternalWatcher,
@@ -43,10 +44,15 @@ import {
   writeWatcherMeta,
 } from "./lib/sessions.mjs";
 import {
-  jitterDelay,
+  backoffDelayFor,
+  detectRenamedResponse,
+  loadWatcherBackoff,
   parseSseData,
   parseSseFrame,
+  RECONNECT_BACKOFF_MS,
+  saveWatcherBackoff,
   STREAM_CONNECT_TIMEOUT_MS,
+  STREAM_HEALTHY_MS,
   STREAM_IDLE_DEADLINE_MS,
   STREAM_RECONCILE_MS,
   withIdleDeadline,
@@ -54,7 +60,6 @@ import {
 import {
   DELIVERY_ID_RE,
   evaluateWake,
-  parseInboxRows,
   readWakeState,
   seedWakeCursor,
   wakeOff,
@@ -97,7 +102,7 @@ function writeStatusSnapshot(stateDir, workers) {
 
 function sleepAbortable(ms, signal) {
   return new Promise((resolve) => {
-    if (signal?.aborted) {
+    if (signal?.aborted || ms <= 0) {
       resolve();
       return;
     }
@@ -124,6 +129,8 @@ export class AgentStreamWorker {
     this.connectTimeoutMs = deps.connectTimeoutMs ?? STREAM_CONNECT_TIMEOUT_MS;
     this.idleDeadlineMs = deps.idleDeadlineMs ?? STREAM_IDLE_DEADLINE_MS;
     this.reconcileMs = deps.reconcileMs ?? STREAM_RECONCILE_MS;
+    this.healthyMs = deps.healthyMs ?? STREAM_HEALTHY_MS;
+    this.backoffLadder = deps.backoffLadder ?? RECONNECT_BACKOFF_MS;
     this.onStateChange = deps.onStateChange || (() => {});
 
     this.state = "starting";
@@ -132,6 +139,8 @@ export class AgentStreamWorker {
     this.lockPath = watcherLockPath(this.stateDir, this.agent);
     this.ownsLock = false;
     this.key = "";
+    this.seedFailed = false;
+    this.reconcileCursor = "0";
     this.stopped = false;
     this.agentApiMissingWarned = false;
     this.loopPromise = null;
@@ -159,19 +168,55 @@ export class AgentStreamWorker {
     return appendLog(`sidecar[${this.agent}] ${line}`, this.env);
   }
 
+  refreshKeyFromDisk() {
+    const latest = resolveKey(this.agent, this.env);
+    if (latest.key && latest.key !== this.key) {
+      this.key = latest.key;
+      void this.log(`reloaded rotated credential from ${latest.source}`);
+    }
+  }
+
   makeInboxReader() {
-    return async (_who, argv, timeoutMs = 15_000) => {
-      const res = await this.run(getCliBin(this.env), argv, {
-        env: this.env,
-        extraEnv: { AGENTBUS_AGENT: this.agent, AGENTBUS_API_KEY: this.key },
-        cwd: this.workspace || undefined,
-        timeoutMs,
-      });
-      return {
-        rows: res.code === 0 ? parseInboxRows(tryParseJson(res.stdout)) : null,
-        error: clip(redact(res.stderr || res.stdout || `exit ${res.code}`, this.env), 160),
-      };
-    };
+    return makeFastInboxReader(this.agent, this.key, {
+      workspace: this.workspace,
+      env: this.env,
+      run: this.run,
+      baseUrl: this.baseUrl,
+      stateDir: this.stateDir,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: 12_000,
+      maxRetries: 2,
+      signal: this.ac.signal,
+    });
+  }
+
+  async ensureSeeded() {
+    const wakeFile = wakeStatePath(this.agent, this.stateDir);
+    if (existsSync(wakeFile)) {
+      const cursor = readWakeState(wakeFile).state.cursor;
+      if (Number(this.reconcileCursor) < cursor) this.reconcileCursor = String(cursor);
+      if (this.seedFailed) {
+        this.seedFailed = false;
+        await this.log(`wake state recovered at cursor ${cursor}`);
+      }
+      return true;
+    }
+    try {
+      const seeded = await seedWakeCursor(wakeFile, this.agent, this.makeInboxReader());
+      if (seeded !== undefined) {
+        this.reconcileCursor = String(seeded);
+        if (this.seedFailed) {
+          await this.log(`deferred cursor seed succeeded at ${seeded}`);
+        }
+        this.seedFailed = false;
+        return true;
+      }
+      return existsSync(wakeFile);
+    } catch (err) {
+      this.seedFailed = true;
+      await this.log(`cursor seed deferred (offline/transient): ${oneline(err.message, 160)}`);
+      return false;
+    }
   }
 
   async deliverViaAgentApi(digest) {
@@ -179,10 +224,12 @@ export class AgentStreamWorker {
     let args;
     if (this.conversationId) {
       args = ["send-message", this.conversationId, digest];
-    } else if (this.env.AGENTBUS_AGY_NEW_CONVERSATION === "1") {
+    } else if (this.env.AGENTBUS_AGY_NEW_CONVERSATION !== "0") {
       args = ["new-conversation", digest];
     } else {
-      await this.log("skipping agentapi delivery: no conversationId registered");
+      await this.log(
+        "skipping agentapi delivery: no conversationId registered and new-conversation disabled",
+      );
       return false;
     }
 
@@ -199,13 +246,16 @@ export class AgentStreamWorker {
       this.agentApiMissingWarned = true;
       await this.log(`agentapi binary (${apiBin}) unavailable; cannot push into conversation`);
     } else {
-      await this.log(`agentapi ${args[0]} failed (exit ${res.code}): ${oneline(res.stderr || res.stdout, 200)}`);
+      await this.log(
+        `agentapi ${args[0]} failed (exit ${res.code}): ${oneline(res.stderr || res.stdout, 200)}`,
+      );
     }
     return false;
   }
 
   async triggerWake() {
     if (wakeOff(this.env)) return;
+    if (this.seedFailed && !(await this.ensureSeeded())) return;
     const wakeFile = wakeStatePath(this.agent, this.stateDir);
     try {
       const outcome = await evaluateWake(wakeFile, this.agent, this.makeInboxReader(), {
@@ -214,8 +264,10 @@ export class AgentStreamWorker {
         },
       });
       if (outcome.action === "deliver") {
+        if (outcome.cursor) this.reconcileCursor = String(outcome.cursor);
         await this.deliverViaAgentApi(outcome.text);
       } else if (outcome.action === "skip_backlog" || outcome.action === "rate_limited") {
+        if (outcome.cursor) this.reconcileCursor = String(outcome.cursor);
         await this.log(outcome.notice);
       }
     } catch (err) {
@@ -224,36 +276,30 @@ export class AgentStreamWorker {
   }
 
   async inboxHasMailAfter(cursor) {
-    try {
-      const url = `${this.baseUrl}/v1/inbox?cursor=${encodeURIComponent(cursor || "0")}&limit=1`;
-      const res = await this.fetchImpl(url, {
-        headers: {
-          Authorization: `Bearer ${this.key}`,
-          "X-AgentBus-Agent": this.agent,
-        },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return false;
-      const body = await res.json();
-      return Array.isArray(body?.messages) && body.messages.length > 0;
-    } catch {
-      return false;
-    }
+    const res = await apiInbox(this.agent, this.key, {
+      cursor: Number(cursor) || 0,
+      limit: 1,
+      unread: true,
+      env: this.env,
+      baseUrl: this.baseUrl,
+      stateDir: this.stateDir,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: 10_000,
+      maxRetries: 1,
+      signal: this.ac.signal,
+    });
+    return Array.isArray(res.rows) && res.rows.length > 0;
   }
 
-  async keyReallyRevoked() {
-    try {
-      const res = await this.fetchImpl(`${this.baseUrl}/v1/whoami`, {
-        headers: {
-          Authorization: `Bearer ${this.key}`,
-          "X-AgentBus-Agent": this.agent,
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-      return res.status === 401 || res.status === 403;
-    } catch {
-      return false;
-    }
+  async confirmTerminalAuth() {
+    this.refreshKeyFromDisk();
+    return checkKeyRevokedHttp(this.agent, this.key, {
+      env: this.env,
+      baseUrl: this.baseUrl,
+      stateDir: this.stateDir,
+      fetchImpl: this.fetchImpl,
+      signal: this.ac.signal,
+    });
   }
 
   start() {
@@ -297,6 +343,7 @@ export class AgentStreamWorker {
       env: this.env,
       stateDir: this.stateDir,
       run: this.run,
+      fetchImpl: this.fetchImpl,
     });
     if (!binding.ok && !binding.unknown) {
       this.setState("down", binding.detail);
@@ -304,7 +351,9 @@ export class AgentStreamWorker {
       return;
     }
     if (!binding.ok && binding.unknown) {
-      await this.log(`key binding unverified (${binding.detail}); continuing unverified`);
+      await this.log(
+        `key binding unverified (${binding.detail}); continuing into resilient reconnect loop`,
+      );
     }
 
     // Check whether another harness (Claude Code / omo) holds this agent's stream.
@@ -329,23 +378,10 @@ export class AgentStreamWorker {
     }
     this.ownsLock = true;
 
-    const wakeFile = wakeStatePath(this.agent, this.stateDir);
-    let baseline = 0;
-    let seedFailed = false;
-    try {
-      if (existsSync(wakeFile)) {
-        baseline = readWakeState(wakeFile).state.cursor;
-      } else {
-        const seeded = await seedWakeCursor(wakeFile, this.agent, this.makeInboxReader());
-        if (seeded !== undefined) baseline = seeded;
-      }
-    } catch (err) {
-      seedFailed = true;
-      await this.log(`cursor seed failed: ${oneline(err.message, 160)}`);
-    }
+    await this.ensureSeeded();
 
     try {
-      await this.streamLoop(baseline, seedFailed);
+      await this.streamLoop();
     } finally {
       if (this.ownsLock) {
         this.ownsLock = false;
@@ -354,12 +390,22 @@ export class AgentStreamWorker {
     }
   }
 
-  async streamLoop(initialCursor, seedFailed) {
+  async streamLoop() {
     let lastId = "";
-    let reconcileCursor = String(initialCursor || 0);
-    let backoff = 1_000;
+    const backoffState = loadWatcherBackoff(this.stateDir, this.agent);
+    let failures = backoffState.failures;
+    let lastFailureAt = backoffState.lastFailureAt;
+
+    const markStreamHealthyIfReady = (openedAt) => {
+      if ((failures > 0 || lastFailureAt > 0) && Date.now() - openedAt >= this.healthyMs) {
+        failures = 0;
+        lastFailureAt = 0;
+        saveWatcherBackoff(this.stateDir, this.agent, { failures: 0, lastFailureAt: 0 });
+      }
+    };
 
     while (!this.ac.signal.aborted) {
+      this.refreshKeyFromDisk();
       let live = Boolean(lastId);
       const attempt = new AbortController();
       const onParentAbort = () => attempt.abort();
@@ -387,18 +433,36 @@ export class AgentStreamWorker {
         }
 
         if (!res.ok || !res.body) {
+          if (res.status === 409) {
+            const rawBody = await res.text().catch(() => "");
+            const renamed = detectRenamedResponse(409, tryParseJson(rawBody));
+            if (renamed) {
+              this.setState("down", `renamed to ${renamed.currentName}`);
+              await this.log(renamed.message);
+              return;
+            }
+          }
           await this.log(`stream connect failed: HTTP ${res.status}`);
-          if ((res.status === 401 || res.status === 403) && (await this.keyReallyRevoked())) {
-            this.setState("down", `credential rejected (HTTP ${res.status})`);
-            await this.log("credential confirmed REVOKED/REJECTED by REST — stopping permanently");
-            return;
+          if (res.status === 401 || res.status === 403 || res.status === 410) {
+            const confirmed = await this.confirmTerminalAuth();
+            if (confirmed !== 0) {
+              this.setState("down", `credential rejected (HTTP ${confirmed})`);
+              await this.log(
+                `credential confirmed REVOKED/REJECTED by REST (HTTP ${confirmed}) — stopping permanently`,
+              );
+              return;
+            }
           }
           throw new Error(`HTTP ${res.status}`);
         }
 
+        const openedAt = Date.now();
         await this.log(`stream connected${lastId ? ` (resume ${lastId})` : " (live only)"}`);
-        if (live) this.setState("live", "");
-        backoff = 1_000;
+        if (live) {
+          this.setState("live", "");
+          // Reconnect after drop/outage: drain any mail missed while offline.
+          await this.triggerWake();
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -415,12 +479,16 @@ export class AgentStreamWorker {
           );
           if (done) break;
 
-          if (!seedFailed && Date.now() - lastReconcile >= this.reconcileMs) {
+          // Only reset backoff once stream stays open & healthy for healthyMs (30s).
+          markStreamHealthyIfReady(openedAt);
+
+          if (Date.now() - lastReconcile >= this.reconcileMs) {
             lastReconcile = Date.now();
-            if (await this.inboxHasMailAfter(reconcileCursor)) {
-              await this.log("reconcile found mail stream missed — reconnecting to replay");
-              void reader.cancel().catch(() => {});
-              break;
+            if (await this.ensureSeeded()) {
+              if (await this.inboxHasMailAfter(this.reconcileCursor)) {
+                await this.log("reconcile found missed mail; waking directly");
+                await this.triggerWake();
+              }
             }
           }
 
@@ -436,21 +504,34 @@ export class AgentStreamWorker {
                 live = true;
                 this.setState("live", "");
                 await this.log("backlog ended, now live");
+                // Heal offline startup seed and catch up any mail that arrived
+                // during an offline gap or connect window.
+                await this.triggerWake();
               }
               continue;
             }
             if (parsed.id) lastId = parsed.id;
             if (parsed.event === "unauthorized") {
-              this.setState("down", "stream unauthorized");
-              await this.log("stream UNAUTHORIZED — credential revoked; stopping permanently");
-              return;
+              const confirmed = await this.confirmTerminalAuth();
+              if (confirmed !== 0) {
+                this.setState("down", `stream unauthorized (${confirmed})`);
+                await this.log(
+                  `stream UNAUTHORIZED (confirmed HTTP ${confirmed}) — credential revoked; stopping permanently`,
+                );
+                return;
+              }
+              await this.log(
+                "stream said unauthorized but REST /v1/whoami still accepts key; treating as transient and reconnecting",
+              );
+              void reader.cancel().catch(() => {});
+              break;
             }
             if (!live || !parsed.data || parsed.event !== "message.delivered") continue;
 
             const msg = parseSseData(parsed.data);
             if (!msg) continue;
-            reconcileCursor = String(
-              typeof msg.agent_seq === "number" ? msg.agent_seq : parsed.id || reconcileCursor,
+            this.reconcileCursor = String(
+              typeof msg.agent_seq === "number" ? msg.agent_seq : parsed.id || this.reconcileCursor,
             );
             const from = msg.sender_display || msg.sender_address || "(unknown sender)";
             const subj = msg.subject || "(no subject)";
@@ -471,10 +552,25 @@ export class AgentStreamWorker {
       }
 
       if (this.ac.signal.aborted) return;
-      this.setState("connecting", "backoff");
-      const delay = jitterDelay(backoff);
-      backoff = Math.min(backoff * 2, 30_000);
-      await sleepAbortable(delay, this.ac.signal);
+
+      // Persist backoff position BEFORE opportunistic drain & sleep (SEV-1 #6).
+      const delay = backoffDelayFor(failures, Math.random, this.backoffLadder);
+      failures += 1;
+      lastFailureAt = Date.now();
+      saveWatcherBackoff(this.stateDir, this.agent, { failures, lastFailureAt });
+
+      this.setState("connecting", `backoff ${Math.round(delay / 1000)}s (failures=${failures})`);
+
+      // Opportunistic HTTP drain during SSE backoff (`watch.py:_backoff_and_drain`):
+      // delivers mail even behind SSE-blocking proxies while circuit breaker
+      // fails fast during true outages. `finally` guarantees sleep always runs.
+      try {
+        await this.triggerWake();
+      } catch (drainErr) {
+        await this.log(`backoff HTTP drain failed: ${oneline(String(drainErr), 160)}`);
+      } finally {
+        await sleepAbortable(delay, this.ac.signal);
+      }
     }
   }
 }
@@ -496,17 +592,47 @@ export class SidecarSupervisor {
     for (const s of sessions) {
       if (isValidAgentName(s.agent)) byAgent.set(s.agent, s);
     }
-    const envAgent = String(this.env.AGENTBUS_AGENT || "").trim();
-    const envConv = String(this.env.AGENTBUS_AGY_CONVERSATION_ID || "").trim();
-    if (envAgent && isValidAgentName(envAgent) && (envConv || this.env.AGENTBUS_AGY_NEW_CONVERSATION === "1")) {
-      if (!byAgent.has(envAgent)) {
-        byAgent.set(envAgent, {
-          agent: envAgent,
-          workspace: this.env.AGENTBUS_AGY_WORKSPACE || "",
-          conversationId: envConv,
+
+    // Zero-prompt discovery: watch wired workspaces from `agy-workspaces.txt`
+    // and optional `AGENTBUS_AGY_WATCH_WORKSPACES` BEFORE any conversation exists.
+    const workspaceDirs = [];
+    try {
+      const listing = readFileSync(join(getConfigDir(this.env), "agy-workspaces.txt"), "utf8");
+      for (const raw of listing.split(/\r?\n/)) {
+        const p = raw.trim();
+        if (p) workspaceDirs.push(p);
+      }
+    } catch {
+      /* no agy-workspaces.txt yet */
+    }
+    const extraDirs = String(this.env.AGENTBUS_AGY_WATCH_WORKSPACES || "").trim();
+    if (extraDirs) {
+      for (const part of extraDirs.split(new RegExp(`[${delimiter},]`))) {
+        const p = part.trim();
+        if (p) workspaceDirs.push(p);
+      }
+    }
+    for (const dir of workspaceDirs) {
+      const declared = findDeclaredAgent(dir);
+      if (declared && !declared.invalid && declared.agent && !byAgent.has(declared.agent)) {
+        byAgent.set(declared.agent, {
+          agent: declared.agent,
+          workspace: dir,
+          conversationId: "",
           updatedAt: Date.now(),
         });
       }
+    }
+
+    const envAgent = String(this.env.AGENTBUS_AGENT || "").trim();
+    const envConv = String(this.env.AGENTBUS_AGY_CONVERSATION_ID || "").trim();
+    if (envAgent && isValidAgentName(envAgent) && !byAgent.has(envAgent)) {
+      byAgent.set(envAgent, {
+        agent: envAgent,
+        workspace: this.env.AGENTBUS_AGY_WORKSPACE || "",
+        conversationId: envConv,
+        updatedAt: Date.now(),
+      });
     }
     return byAgent;
   }

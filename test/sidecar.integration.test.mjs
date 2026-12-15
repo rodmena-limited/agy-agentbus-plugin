@@ -274,15 +274,21 @@ describe("Antigravity App SSE sidecar integration (R10)", () => {
     assert.equal(existsSync(watcherLockPath(fx.state, fx.agent)), false);
   });
 
-  it("stops permanently on SSE event: unauthorized", async () => {
+  it("stops permanently on confirmed SSE event: unauthorized and survives transient unauthorized", async () => {
     const fx = makeSidecarFixture({ agent: "unauth-sse-agent" });
     let streamAttempts = 0;
+    let whoamiStatus = 401;
     const { url } = await createStubServer((req, res) => {
       if (req.url?.startsWith("/v1/stream")) {
         streamAttempts += 1;
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         res.write(": connected\n\nevent: unauthorized\ndata: {}\n\n");
         res.end();
+        return;
+      }
+      if (req.url?.startsWith("/v1/whoami")) {
+        res.writeHead(whoamiStatus, { "Content-Type": "application/json" });
+        res.end("{}");
         return;
       }
       res.writeHead(200);
@@ -308,6 +314,86 @@ describe("Antigravity App SSE sidecar integration (R10)", () => {
     await worker.start();
     assert.equal(worker.state, "down");
     assert.equal(streamAttempts, 1);
+
+    // Transient unauthorized (REST /v1/whoami still 200) must NOT kill the worker.
+    whoamiStatus = 200;
+    streamAttempts = 0;
+    const worker2 = new AgentStreamWorker(
+      fx.agent,
+      { workspace: fx.ws, conversationId: "conv-unauth-transient" },
+      {
+        env: {
+          ...process.env,
+          AGENTBUS_CONFIG_DIR: fx.cfg,
+          AGENTBUS_AGY_STATE_DIR: fx.state,
+          AGENTBUS_BASE_URL: url,
+          AGENTBUS_BIN: fx.fakeCli,
+          AGENTBUS_AGENTAPI_BIN: fx.fakeAgentApi,
+        },
+        stateDir: fx.state,
+        baseUrl: url,
+      },
+    );
+    const p2 = worker2.start();
+    await waitFor(() => streamAttempts >= 2);
+    assert.notEqual(worker2.state, "down");
+    await worker2.stop();
+    await p2;
+  });
+
+  it("auto-discovers wired workspaces from agy-workspaces.txt before any conversation exists and wakes via agentapi new-conversation", async () => {
+    const fx = makeSidecarFixture({ agent: "zero-prompt-agent" });
+    mkdirSync(join(fx.ws, ".agentbus"), { recursive: true });
+    writeFileSync(join(fx.ws, ".agentbus", "agent"), `${fx.agent}\n`);
+    writeFileSync(join(fx.cfg, "agy-workspaces.txt"), `${fx.ws}\n`);
+
+    let streamRes;
+    const { url } = await createStubServer((req, res) => {
+      if (req.url?.startsWith("/v1/stream")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        res.write(": connected\n\n");
+        streamRes = res;
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ messages: [] }));
+    });
+
+    const child = spawn(process.execPath, [SIDECAR_SCRIPT], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        AGENTBUS_CONFIG_DIR: fx.cfg,
+        AGENTBUS_AGY_STATE_DIR: fx.state,
+        AGENTBUS_BASE_URL: url,
+        AGENTBUS_BIN: fx.fakeCli,
+        AGENTBUS_AGENTAPI_BIN: fx.fakeAgentApi,
+        AGENTBUS_SIDECAR_SCAN_MS: "100",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    cleanups.push(async () => {
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await new Promise((r) => child.once("exit", r));
+      }
+    });
+
+    // Sidecar connects SSE with ZERO sessions.json entry!
+    await waitFor(() => streamRes !== undefined);
+    fx.setInboxRows([
+      { delivery_id: "01ZERO0001", subject: "Zero prompt wake", sender_display: "alice", agent_seq: 1 },
+    ]);
+    streamRes.write(
+      `id: 1\nevent: message.delivered\ndata: ${JSON.stringify({ delivery_id: "01ZERO0001", subject: "Zero prompt wake", sender_display: "alice", agent_seq: 1 })}\n\n`,
+    );
+
+    const deliveries = await waitFor(() => {
+      const d = fx.readDeliveries();
+      return d.length > 0 ? d : null;
+    });
+    assert.equal(deliveries[0][0], "new-conversation");
+    assert.match(deliveries[0][1], /01ZERO0001/);
   });
 
   it("stays passive when another harness holds the agent via watch-check exit 4", async () => {
