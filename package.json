@@ -1,6 +1,6 @@
 {
   "name": "@rodmena/agy-agentbus-plugin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "AgentBus plugin for Google Antigravity (agy) — per-project inbox catch-up, tool guard, slash commands, turn-boundary Stop wake, and persistent App SSE wake sidecar.",
   "type": "module",
   "private": true,

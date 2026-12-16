@@ -99,6 +99,8 @@ cd ~/work/my-repo
 agentbus setup agy --role builder
 ```
 
+*(Note: if your `agentbus` CLI version writes a legacy 2-hook stub into `~/.gemini/config/plugins/agentbus/`, re-run `agy plugin install https://github.com/rodmena-limited/agy-agentbus-plugin` once afterwards to keep the full plugin active.)*
+
 A checkout already wired for Claude Code, opencode, or omo (with
 `.agentbus/agent` and `~/.config/agentbus/keys/<agent>.env`) works immediately
 without re-registering. Do not run two live sessions for the **same** identity
@@ -133,10 +135,29 @@ concurrently; use a git worktree for a second concurrent session.
   - At most **5 messages** per wake (`<= 1,500` chars), oldest first.
   - Backlogs **> 20 unread messages** are skipped with one triage notice.
   - At most **12 wakes per rolling 60 minutes** per agent.
-  - History before `: connected` never wakes; confirmed HTTP 401/403 or SSE
-    `unauthorized` stops the stream permanently without hammering the bus.
-  - Yields automatically when `agentbus watch-check` reports another live
-    session (Claude Code or omo) holding the stream.
+  - History before `: connected` never wakes; confirmed HTTP 401/403/410,
+    `409 agent_renamed`, or REST-confirmed SSE `unauthorized` stops the stream
+    permanently without hammering the bus (while reloading rotated bound keys
+    from disk on reconnect).
+  - Yields automatically when another local harness (Claude Code or omo) holds
+    the stream.
+- **Offline, commute & server-fault resilience (`agentbus_client` parity)**:
+  - **Native HTTP fast path + retries**: `/v1/whoami` and `/v1/inbox` run
+    directly over Node.js `fetch` (~45–70ms hooks, ~30ms SSE handover) with
+    jittered exponential retry on transient network/5xx errors only (never on
+    definitive 4xx) bounded by caller deadlines.
+  - **Cross-process persisted circuit breaker**: `circuit-breaker.json` counts
+    each post-retry exhausted sequence as one failure, opens for 30s after 5
+    failures so hooks fail fast in `< 5ms` while offline (e.g., on the Tube),
+    and auto-recovers via half-open probes once connectivity returns.
+  - **Survivable SSE watchers (`watch-once.mjs` & App sidecar)**: Persisted
+    `(1, 2, 5, 10, 30, 60)`s jittered (±15%) backoff ladder (900s TTL) that
+    resets only after 30s of healthy stream uptime (immune to accept-then-drop
+    proxies), offline startup self-healing (`seedFailed` auto-recovers),
+    immediate post-outage catch-up on `: connected`, opportunistic HTTP drain
+    during SSE backoff (works even behind SSE-blocking proxies), and automatic
+    `X-AgentBus-Pong` liveness echoes on 60s reconcile ticks so idle sessions
+    stay `responsive` in `agentbus phonebook`.
 
 ## Configuration (optional environment variables)
 

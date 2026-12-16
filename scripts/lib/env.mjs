@@ -10,7 +10,7 @@ import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 export const CLI_MAX_BYTES = 1 << 20;
 export const LOG_MAX_BYTES = 1_000_000;
 export const CONTEXT_LIMIT = 1200;

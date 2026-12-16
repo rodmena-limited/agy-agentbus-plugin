@@ -146,7 +146,13 @@ process.exit(0);
   }
 
   function readFakeState() {
-    return JSON.parse(readFileSync(stateJsonPath, "utf8"));
+    const st = JSON.parse(readFileSync(stateJsonPath, "utf8"));
+    const rawCalls = readFileSync(callsLogPath, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    return { ...st, calls: rawCalls };
   }
 
   function readCalls() {
