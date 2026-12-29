@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   extractWorkspace,
+  extractWorkspaces,
   isSubagentPayload,
   isValidAgentName,
   keyBindingVerdict,
@@ -137,6 +138,58 @@ describe("identity & credentials", () => {
       false,
     );
     assert.equal(isSubagentPayload({ conversationId: "only-1" }), false);
+  });
+
+  it("scans all workspacePaths and prefers wired cwd in multi-workspace sessions (SPEC 0004 R1)", () => {
+    const unwiredParent = makeTempDir();
+    const wiredChild = join(unwiredParent, "stabilize-audit");
+    const otherWired = makeTempDir();
+    mkdirSync(join(wiredChild, ".agentbus"), { recursive: true });
+    writeFileSync(join(wiredChild, ".agentbus", "agent"), "stabilize-auditor-1\n");
+    mkdirSync(join(otherWired, ".agentbus"), { recursive: true });
+    writeFileSync(join(otherWired, ".agentbus", "agent"), "other-repo-agent\n");
+
+    // Unwired workspacePaths[0] must NOT shadow wired workspacePaths[1].
+    const id1 = resolveIdentity(
+      { workspacePaths: [unwiredParent, wiredChild], cwd: unwiredParent },
+      {},
+    );
+    assert.equal(id1.agent, "stabilize-auditor-1");
+    assert.equal(id1.workspace, wiredChild);
+    assert.equal(id1.source, "workspace-file");
+
+    // Active wired cwd beats an older wired workspace at workspacePaths[0].
+    const id2 = resolveIdentity(
+      { workspacePaths: [otherWired, wiredChild], cwd: wiredChild },
+      {},
+    );
+    assert.equal(id2.agent, "stabilize-auditor-1");
+    assert.equal(id2.workspace, wiredChild);
+
+    // Deduplicates duplicate paths while keeping order.
+    assert.deepEqual(
+      extractWorkspaces({ workspacePaths: [unwiredParent, wiredChild], cwd: wiredChild }),
+      [wiredChild, unwiredParent],
+    );
+
+    // Hostile .agentbus/agent in an earlier workspace still fails closed (REG-8d).
+    const hostile = makeTempDir();
+    mkdirSync(join(hostile, ".agentbus"), { recursive: true });
+    writeFileSync(join(hostile, ".agentbus", "agent"), "../operator\n");
+    const idHostile = resolveIdentity({ workspacePaths: [hostile, wiredChild] }, {});
+    assert.equal(idHostile.agent, "");
+    assert.equal(idHostile.source, "invalid-name");
+    assert.equal(idHostile.rejected, "../operator");
+
+    // Opt-in mode skips non-opted-in workspacePaths[0] and resolves opted-in workspacePaths[1].
+    const cfg = makeTempDir();
+    writeFileSync(join(cfg, "agy-workspaces.txt"), `${wiredChild}\n`);
+    const idOpt = resolveIdentity(
+      { workspacePaths: [otherWired, wiredChild] },
+      { AGENTBUS_CONFIG_DIR: cfg, AGENTBUS_AGY_OPT_IN_ONLY: "1" },
+    );
+    assert.equal(idOpt.agent, "stabilize-auditor-1");
+    assert.equal(idOpt.workspace, wiredChild);
   });
 
   it("reads bound key from keys/<agent>.env before env fallback", () => {

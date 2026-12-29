@@ -677,4 +677,59 @@ process.exit(0);
     assert.equal(out.decision, "continue");
     assert.match(out.reason, /01POLL0002/);
   });
+
+  it("resolves wired workspacePaths[1] behind unwired workspacePaths[0] and auto-arms resumed sessions once in PreInvocation (SPEC 0004)", () => {
+    const fx = makeFixture();
+    const unwiredParent = join(fx.root, "unwired-parent");
+    mkdirSync(unwiredParent, { recursive: true });
+
+    // Resumed session (no SessionStart, no prior watcher-meta): PreInvocation
+    // finds builder-1 in workspacePaths[1] and injects watch-once.mjs once.
+    const resumed1 = fx.runHook("pre-invocation", {
+      conversationId: "conv-resumed-1",
+      rootConversationId: "conv-resumed-1",
+      workspacePaths: [unwiredParent, fx.ws],
+      cwd: unwiredParent,
+      invocationNum: 0,
+    });
+    const text1 = resumed1.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    assert.match(text1, /watch-once\.mjs/);
+    assert.match(text1, new RegExp(fx.ws.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+    // Subsequent turn does not spam the prompt when never armed.
+    const resumed2 = fx.runHook("pre-invocation", {
+      conversationId: "conv-resumed-1",
+      rootConversationId: "conv-resumed-1",
+      workspacePaths: [unwiredParent, fx.ws],
+      cwd: unwiredParent,
+      invocationNum: 0,
+    });
+    assert.deepEqual(resumed2, {});
+
+    // When an external watcher holds the stream on Turn 1, PreInvocation stays
+    // passive without burning the one-shot flag, then arms once external yields.
+    fx.updateFakeState({
+      watchCheckCode: 4,
+      watchCheckBody: { holders: [{ kind: "session_monitor", path: "/tmp/claude.pid" }] },
+    });
+    const passiveTurn = fx.runHook("pre-invocation", {
+      conversationId: "conv-resumed-2",
+      rootConversationId: "conv-resumed-2",
+      workspacePaths: [unwiredParent, fx.ws],
+      invocationNum: 0,
+    });
+    assert.deepEqual(passiveTurn, {});
+
+    fx.updateFakeState({ watchCheckCode: 0, watchCheckBody: { holders: [] } });
+    const afterExternalYields = fx.runHook("pre-invocation", {
+      conversationId: "conv-resumed-2",
+      rootConversationId: "conv-resumed-2",
+      workspacePaths: [unwiredParent, fx.ws],
+      invocationNum: 0,
+    });
+    assert.match(
+      afterExternalYields.injectSteps?.[0]?.systemMessage?.systemMessage || "",
+      /watch-once\.mjs/,
+    );
+  });
 });

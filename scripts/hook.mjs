@@ -38,6 +38,7 @@ import {
   checkExternalWatcher,
   consumeSkipNextPending,
   drainQueuedNotices,
+  hasOnceFlag,
   inspectWatcherLock,
   markOnceFlag,
   markSessionStartHandled,
@@ -205,6 +206,9 @@ export async function handleSessionStart(payload, options = {}) {
     env.AGENTBUS_AGY_AUTO_WATCH !== "0" &&
     id.workspace
   ) {
+    if (convId) {
+      markOnceFlag(stateDir, convId, "auto-watch-prompted");
+    }
     notices.unshift(
       armWatchInstruction(
         id.agent,
@@ -269,9 +273,13 @@ export async function handlePreInvocation(payload, options = {}) {
     /* best effort */
   }
 
-  // Self-healing monitor check: if this session previously had a live
-  // `watch-once` listener (or a prior wake) and the watcher lock is no longer
-  // held outside the 15s handover window, remind the agent to re-arm it.
+  // Auto-arm & self-healing monitor check:
+  //   1. Resumed conversations (`agy -c` / `agy -r`) or newly wired checkouts
+  //      where `SessionStart` did not run get a one-time prompt to arm
+  //      `watch-once.mjs` once no local or external watcher holds the stream.
+  //   2. Agents that previously had a live `watch-once` listener (or a prior
+  //      wake) whose lock disappeared outside the 15s handover window (e.g.
+  //      server restart or crash) are reminded to re-arm immediately.
   if (
     !skippedTurn1 &&
     !recentlyHandedOver &&
@@ -283,20 +291,22 @@ export async function handlePreInvocation(payload, options = {}) {
     if (!localLock.held) {
       const meta = readWatcherMeta(stateDir, id.agent);
       const previouslyWatched = meta?.kind === "watch-once" || hadPriorWake;
-      if (previouslyWatched) {
+      const firstTimeUnprompted =
+        Boolean(convId) && !hasOnceFlag(stateDir, convId, "auto-watch-prompted");
+      if (previouslyWatched || firstTimeUnprompted) {
         const external = await checkExternalWatcher(id.agent, key, {
           workspace: id.workspace,
           env,
           run,
         });
         if (!external.held) {
-          notices.push(
-            armWatchInstruction(
-              id.agent,
-              id.workspace,
-              `AgentBus wake listener is no longer running for ${id.agent} — re-arm it to stay reachable.`,
-            ),
-          );
+          if (firstTimeUnprompted) {
+            markOnceFlag(stateDir, convId, "auto-watch-prompted");
+          }
+          const heading = previouslyWatched
+            ? `AgentBus wake listener is no longer running for ${id.agent} — re-arm it to stay reachable.`
+            : `AgentBus live wake is not armed yet for ${id.agent} (interactive sessions only; skip in one-shot -p runs).`;
+          notices.push(armWatchInstruction(id.agent, id.workspace, heading));
         }
       }
     }

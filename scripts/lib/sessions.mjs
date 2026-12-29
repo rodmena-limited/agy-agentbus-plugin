@@ -112,6 +112,15 @@ export function queueOnceNotice(stateDir, conversationId, key, message) {
 }
 
 /**
+ * Return true if `key` has already been marked shown for `conversationId`.
+ */
+export function hasOnceFlag(stateDir, conversationId, key) {
+  if (!stateDir || !conversationId || !key) return false;
+  const data = readJsonObj(sessionFlagsPath(stateDir, conversationId));
+  return Boolean(data.shown && typeof data.shown === "object" && data.shown[key]);
+}
+
+/**
  * Return true if `key` has not yet been marked shown for `conversationId`,
  * marking it shown atomically.
  */

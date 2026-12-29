@@ -27,7 +27,7 @@ function isExistingDir(p) {
 }
 
 /**
- * Extract the workspace directory from an Antigravity hook payload.
+ * Extract the primary workspace directory from an Antigravity hook payload.
  * Never falls back to `process.cwd()`, because Antigravity runs plugin hooks
  * with `<plugin-root>` as cwd.
  */
@@ -40,6 +40,31 @@ export function extractWorkspace(payload) {
   }
   if (isExistingDir(payload.cwd)) return payload.cwd;
   return "";
+}
+
+/**
+ * Extract all existing absolute candidate directories from an Antigravity hook
+ * payload, deduplicated by canonical realpath. Checks `payload.cwd` first when
+ * present (so multi-workspace/resumed sessions prefer the active directory when
+ * wired), followed by every existing entry in `payload.workspacePaths` in order.
+ * Never falls back to `process.cwd()`.
+ */
+export function extractWorkspaces(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  const candidates = [];
+  const seen = new Set();
+  const push = (p) => {
+    if (!isExistingDir(p)) return;
+    const canon = safeRealpath(p);
+    if (seen.has(canon)) return;
+    seen.add(canon);
+    candidates.push(p);
+  };
+  if (isExistingDir(payload.cwd)) push(payload.cwd);
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const candidate of payload.workspacePaths) push(candidate);
+  }
+  return candidates;
 }
 
 /**
@@ -183,47 +208,61 @@ export function resolveWorktreeBleed(workspace, envAgent) {
  * its own `.agentbus/agent` or activate an unrelated project.
  */
 export function resolveIdentity(payload, env = process.env) {
-  const workspace = extractWorkspace(payload);
+  const workspaces = extractWorkspaces(payload);
 
-  if (workspace) {
-    if (!isOptedInWorkspace(workspace, env)) {
-      return { agent: "", workspace, projectRoot: "", source: "not-opted-in" };
-    }
-    const declared = findDeclaredAgent(workspace);
-    if (declared) {
-      if (declared.invalid) {
+  if (workspaces.length > 0) {
+    let firstOptedIn = "";
+    for (const workspace of workspaces) {
+      if (!isOptedInWorkspace(workspace, env)) {
+        continue;
+      }
+      if (!firstOptedIn) firstOptedIn = workspace;
+      const declared = findDeclaredAgent(workspace);
+      if (declared) {
+        if (declared.invalid) {
+          return {
+            agent: "",
+            workspace,
+            projectRoot: declared.root,
+            source: "invalid-name",
+            rejected: declared.raw,
+          };
+        }
         return {
-          agent: "",
+          agent: declared.agent,
           workspace,
           projectRoot: declared.root,
-          source: "invalid-name",
-          rejected: declared.raw,
+          source: "workspace-file",
         };
       }
-      return {
-        agent: declared.agent,
-        workspace,
-        projectRoot: declared.root,
-        source: "workspace-file",
-      };
+    }
+
+    if (!firstOptedIn) {
+      return { agent: "", workspace: workspaces[0], projectRoot: "", source: "not-opted-in" };
     }
 
     if (env.AGENTBUS_AGY_ALLOW_ENV_AGENT === "1") {
       const envAgent = String(env.AGENTBUS_AGENT || "").trim();
-      if (!envAgent) return { agent: "", workspace, projectRoot: "", source: "none" };
+      if (!envAgent) return { agent: "", workspace: firstOptedIn, projectRoot: "", source: "none" };
       if (!isValidAgentName(envAgent)) {
-        return { agent: "", workspace, projectRoot: "", source: "invalid-name", rejected: envAgent };
+        return {
+          agent: "",
+          workspace: firstOptedIn,
+          projectRoot: "",
+          source: "invalid-name",
+          rejected: envAgent,
+        };
       }
-      const corrected = resolveWorktreeBleed(workspace, envAgent);
+      const corrected = resolveWorktreeBleed(firstOptedIn, envAgent);
       return {
         agent: corrected || envAgent,
-        workspace,
-        projectRoot: workspace,
+        workspace: firstOptedIn,
+        projectRoot: firstOptedIn,
         source: corrected ? "worktree-bleed-corrected" : "env",
       };
     }
 
-    return { agent: "", workspace, projectRoot: "", source: "none" };
+    return { agent: "", workspace: firstOptedIn, projectRoot: "", source: "none" };
   }
 
   // No workspace in payload: stay silent unless explicitly opted into env mode.
