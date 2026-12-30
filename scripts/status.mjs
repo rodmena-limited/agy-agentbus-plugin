@@ -24,7 +24,13 @@ import {
   readWatcherMeta,
   watcherLockPath,
 } from "./lib/sessions.mjs";
-import { readWakeState, recentWakes, WAKE_RATE_MAX, wakeOff, wakeStatePath } from "./lib/wake.mjs";
+import {
+  readWakeState,
+  recentWakes,
+  resolveWakeRateMax,
+  wakeOff,
+  wakeStatePath,
+} from "./lib/wake.mjs";
 import { sidecarStatusPath } from "./sidecar-wake.mjs";
 
 export async function collectStatus(options = {}) {
@@ -74,7 +80,7 @@ export async function collectStatus(options = {}) {
     base.wake = {
       cursor: state.cursor,
       wakesLastHour: recentWakes(state.wakes).length,
-      rateLimit: WAKE_RATE_MAX,
+      rateLimit: resolveWakeRateMax(env),
       corrupt,
       stateFile: wakeFile,
     };
@@ -169,8 +175,9 @@ export function formatStatusText(s) {
     `  Wake mode:    ${s.wakeMode}`,
   ];
   if (s.wake && !s.wake.error) {
+    const capLabel = s.wake.rateLimit > 0 ? String(s.wake.rateLimit) : "unlimited";
     lines.push(
-      `  Wake state:   cursor ${s.wake.cursor}, ${s.wake.wakesLastHour}/${s.wake.rateLimit} wake(s) in last hour`,
+      `  Wake state:   cursor ${s.wake.cursor}, ${s.wake.wakesLastHour}/${capLabel} wake(s) in last hour`,
     );
   }
   if (s.registeredSession?.conversationId) {

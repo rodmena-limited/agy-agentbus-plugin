@@ -12,6 +12,8 @@ import {
   WAKE_BACKLOG_LIMIT,
   WAKE_BATCH_MAX,
   WAKE_RATE_MAX,
+  WAKE_RATE_WINDOW_MS,
+  resolveWakeRateMax,
   wakeDigest,
   wakeOff,
   wakeStatePath,
@@ -19,6 +21,7 @@ import {
   withWakeLock,
   writeWakeState,
 } from "../scripts/lib/wake.mjs";
+import { formatStatusText } from "../scripts/status.mjs";
 
 const tempDirs = [];
 function makeTempDir() {
@@ -112,18 +115,41 @@ describe("bounded wake engine", () => {
     assert.match(res.notice, /25 unread messages/);
   });
 
-  it("enforces 12 wakes per rolling 60 minutes (R5)", async () => {
+  it("does not enforce an hourly wake cap by default", async () => {
+    const dir = makeTempDir();
+    const file = wakeStatePath("agent-unlimited", dir);
+    const now = 5_000_000;
+    const wakes = Array.from({ length: 25 }, (_, i) => now - (i + 1) * 1000);
+    writeWakeState(file, { version: 1, cursor: 10, wakes }, now);
+
+    assert.equal(WAKE_RATE_MAX, 0);
+    assert.equal(resolveWakeRateMax({}), 0);
+    const inbox = async () => ({ rows: [row(11)], error: "" });
+    const delivered = await evaluateWake(file, "agent-unlimited", inbox, { now, env: {} });
+    assert.equal(delivered.action, "deliver");
+    assert.equal(readWakeState(file).state.cursor, 11);
+  });
+
+  it("enforces opt-in AGENTBUS_WAKE_RATE_MAX in both directions (block and resume)", async () => {
     const dir = makeTempDir();
     const file = wakeStatePath("agent-rate", dir);
     const now = 5_000_000;
-    const wakes = Array.from({ length: WAKE_RATE_MAX }, (_, i) => now - (i + 1) * 1000);
+    const env = { AGENTBUS_WAKE_RATE_MAX: "2" };
+    const wakes = [now - 50_000, now - 10_000];
     writeWakeState(file, { version: 1, cursor: 10, wakes }, now);
 
     const inbox = async () => ({ rows: [row(11)], error: "" });
-    const limited = await evaluateWake(file, "agent-rate", inbox, { now });
+    const limited = await evaluateWake(file, "agent-rate", inbox, { now, env });
     assert.equal(limited.action, "rate_limited");
     assert.equal(limited.waiting, 1);
+    assert.equal(limited.retryAfterMs, WAKE_RATE_WINDOW_MS - 50_000);
     assert.equal(readWakeState(file).state.cursor, 10);
+
+    // Once the oldest wake ages past the 60-minute window, delivery resumes automatically.
+    const later = now + WAKE_RATE_WINDOW_MS - 49_000;
+    const resumed = await evaluateWake(file, "agent-rate", inbox, { now: later, env });
+    assert.equal(resumed.action, "deliver");
+    assert.equal(readWakeState(file).state.cursor, 11);
   });
 
   it("skips malformed delivery IDs and advances cursor past them without starving (R13)", async () => {
@@ -233,5 +259,25 @@ describe("bounded wake engine", () => {
     assert.equal(wakeOff({ AGENTBUS_WAKE: "off" }), true);
     assert.equal(wakeOff({ AGENTBUS_WAKE: "on" }), false);
     assert.equal(wakeOff({}), false);
+  });
+
+  it("formats status text as unlimited when rateLimit is 0 and numeric when set", () => {
+    const base = {
+      pluginVersion: "0.3.2",
+      workspace: "/tmp/ws",
+      logPath: "/tmp/ws/log",
+      agent: "demo",
+      identitySource: "file",
+      credentialPresent: true,
+      credentialSource: "env",
+      keyBinding: { ok: true },
+      wakeMode: "active-watch (live)",
+      wake: { cursor: 42, wakesLastHour: 15, rateLimit: 0 },
+    };
+    assert.match(formatStatusText(base), /15\/unlimited wake\(s\) in last hour/);
+    assert.match(
+      formatStatusText({ ...base, wake: { cursor: 42, wakesLastHour: 3, rateLimit: 20 } }),
+      /3\/20 wake\(s\) in last hour/,
+    );
   });
 });

@@ -261,36 +261,48 @@ export async function runWatchOnce(options = {}) {
   }
 
   async function tryClaimNow() {
-    if (seedFailed && !(await ensureSeeded())) {
+    while (!ac.signal.aborted) {
+      if (seedFailed && !(await ensureSeeded())) {
+        return null;
+      }
+      const outcome = await evaluateWake(wakeFile, agent, makeReader(), {
+        env,
+        log: (line) => appendLogSync(`watch-once[${agent}] ${line}`, env),
+      });
+      if (outcome.action === "deliver") {
+        reconcileCursor = String(outcome.cursor || reconcileCursor);
+        return {
+          code: 0,
+          status: "delivered",
+          cursor: outcome.cursor,
+          output: `${outcome.text}\n\n${buildRearmInstruction(absWorkspace, scriptPath)}`,
+        };
+      }
+      if (outcome.action === "skip_backlog") {
+        reconcileCursor = String(outcome.cursor || reconcileCursor);
+        return {
+          code: 0,
+          status: "skip_backlog",
+          cursor: outcome.cursor,
+          output: `${outcome.notice}\n\n${buildRearmInstruction(absWorkspace, scriptPath)}`,
+        };
+      }
+      if (outcome.action === "rate_limited") {
+        const waitMs = Math.max(1000, Number(outcome.retryAfterMs) || 5000);
+        appendLogSync(
+          `watch-once[${agent}] ${outcome.notice} Sleeping ${Math.ceil(waitMs / 1000)}s until budget reopens.`,
+          env,
+        );
+        writeWatcherMeta(stateDir, agent, {
+          kind: "watch-once",
+          state: "rate_limited",
+          workspace: absWorkspace,
+          detail: `waiting ${Math.ceil(waitMs / 1000)}s for wake budget`,
+        });
+        await sleepAbortable(waitMs, ac.signal);
+        continue;
+      }
       return null;
-    }
-    const outcome = await evaluateWake(wakeFile, agent, makeReader(), {
-      log: (line) => appendLogSync(`watch-once[${agent}] ${line}`, env),
-    });
-    if (outcome.action === "deliver") {
-      reconcileCursor = String(outcome.cursor || reconcileCursor);
-      return {
-        code: 0,
-        status: "delivered",
-        cursor: outcome.cursor,
-        output: `${outcome.text}\n\n${buildRearmInstruction(absWorkspace, scriptPath)}`,
-      };
-    }
-    if (outcome.action === "skip_backlog") {
-      reconcileCursor = String(outcome.cursor || reconcileCursor);
-      return {
-        code: 0,
-        status: "skip_backlog",
-        cursor: outcome.cursor,
-        output: `${outcome.notice}\n\n${buildRearmInstruction(absWorkspace, scriptPath)}`,
-      };
-    }
-    if (outcome.action === "rate_limited") {
-      return {
-        code: 0,
-        status: "rate_limited",
-        output: `${outcome.notice} Wait before re-arming the wake listener.`,
-      };
     }
     return null;
   }

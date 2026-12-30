@@ -259,6 +259,7 @@ export class AgentStreamWorker {
     const wakeFile = wakeStatePath(this.agent, this.stateDir);
     try {
       const outcome = await evaluateWake(wakeFile, this.agent, this.makeInboxReader(), {
+        env: this.env,
         log: (line) => {
           void this.log(line);
         },

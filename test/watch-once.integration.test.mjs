@@ -7,7 +7,12 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { watcherLockPath } from "../scripts/lib/sessions.mjs";
-import { readWakeState, wakeStatePath, writeWakeState } from "../scripts/lib/wake.mjs";
+import {
+  readWakeState,
+  WAKE_RATE_WINDOW_MS,
+  wakeStatePath,
+  writeWakeState,
+} from "../scripts/lib/wake.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const WATCH_ONCE_SCRIPT = join(REPO_ROOT, "scripts", "watch-once.mjs");
@@ -231,6 +236,45 @@ describe("watch-once.mjs non-blocking CLI SSE wake listener", () => {
     assert.match(stdout, /Idle CLI wake proof/);
     assert.match(stdout, /re-arm/i);
     assert.equal(readWakeState(wakeStatePath(fx.agent, fx.state)).state.cursor, 8);
+    assert.equal(existsSync(watcherLockPath(fx.state, fx.agent)), false);
+  });
+
+  it("waits for retryAfterMs and delivers instead of exiting when opt-in AGENTBUS_WAKE_RATE_MAX is hit", async () => {
+    const fx = makeWatchFixture({
+      agent: "rate-resume-agent",
+      inboxRows: [
+        { delivery_id: "01RATE0011", subject: "Resume after window", sender_display: "bob", agent_seq: 11 },
+      ],
+    });
+    const now = Date.now();
+    // Seed 1 wake that expires in ~600ms under a 1/hour opt-in cap.
+    writeWakeState(
+      wakeStatePath(fx.agent, fx.state),
+      { version: 1, cursor: 10, wakes: [now - WAKE_RATE_WINDOW_MS + 600] },
+      now,
+    );
+
+    const started = Date.now();
+    const res = spawnSync(process.execPath, [WATCH_ONCE_SCRIPT, "--workspace", fx.ws], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        AGENTBUS_CONFIG_DIR: fx.cfg,
+        AGENTBUS_AGY_STATE_DIR: fx.state,
+        AGENTBUS_BIN: fx.fakeCli,
+        AGENTBUS_BASE_URL: "http://127.0.0.1:1",
+        AGENTBUS_WAKE_RATE_MAX: "1",
+      },
+      timeout: 10_000,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 0);
+    assert.ok(elapsed >= 500, `expected watcher to wait for window expiry, took ${elapsed}ms`);
+    assert.match(res.stdout, /01RATE0011/);
+    assert.match(res.stdout, /Resume after window/);
+    assert.doesNotMatch(res.stdout, /hourly budget reached/i);
+    assert.equal(readWakeState(wakeStatePath(fx.agent, fx.state)).state.cursor, 11);
     assert.equal(existsSync(watcherLockPath(fx.state, fx.agent)), false);
   });
 

@@ -26,7 +26,8 @@ import { oneline } from "./env.mjs";
 
 export const WAKE_BATCH_MAX = 5;
 export const WAKE_BACKLOG_LIMIT = 20;
-export const WAKE_RATE_MAX = 12;
+/** Default hourly wake cap: 0 means unlimited (opt-in via AGENTBUS_WAKE_RATE_MAX). */
+export const WAKE_RATE_MAX = 0;
 export const WAKE_RATE_WINDOW_MS = 3_600_000;
 export const TURN_END_MIN_GAP_MS = 10_000;
 export const LOCK_STALE_MS = 180_000;
@@ -43,6 +44,23 @@ export class WakeStateError extends Error {}
 
 export function wakeOff(env = process.env) {
   return env.AGENTBUS_WAKE === "off";
+}
+
+/**
+ * Resolve the optional per-hour wake cap. Returns 0 (unlimited) by default,
+ * or a positive integer when `AGENTBUS_WAKE_RATE_MAX` (or explicit `rateMax`)
+ * is set.
+ */
+export function resolveWakeRateMax(env = process.env, explicit) {
+  if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 0) {
+    return explicit;
+  }
+  const raw = env?.AGENTBUS_WAKE_RATE_MAX;
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number.parseInt(String(raw), 10);
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  }
+  return WAKE_RATE_MAX;
 }
 
 export function wakeStatePath(agent, stateDir) {
@@ -321,7 +339,15 @@ async function sweepBacklog(agent, from, inboxFn) {
  * Persists the new cursor & wake timestamp BEFORE returning `action: "deliver"`.
  */
 export async function evaluateWake(file, agent, inboxFn, options = {}) {
-  const { now = Date.now(), isBusy = () => false, log, recordTurnEnd = false } = options;
+  const {
+    now = Date.now(),
+    isBusy = () => false,
+    log,
+    recordTurnEnd = false,
+    env = process.env,
+    rateMax,
+  } = options;
+  const effectiveRateMax = resolveWakeRateMax(env, rateMax);
 
   const result = await withWakeLock(
     file,
@@ -383,13 +409,17 @@ export async function evaluateWake(file, agent, inboxFn, options = {}) {
         };
       }
 
-      if (recentWakes(state.wakes, now).length >= WAKE_RATE_MAX) {
+      const recent = recentWakes(state.wakes, now);
+      if (effectiveRateMax > 0 && recent.length >= effectiveRateMax) {
+        const oldest = Math.min(...recent);
+        const retryAfterMs = Math.max(1000, oldest + WAKE_RATE_WINDOW_MS - now);
         return {
           action: "rate_limited",
           waiting: rows.length,
+          retryAfterMs,
           corruptNotice,
           notice:
-            `AgentBus: wake paused — ${WAKE_RATE_MAX} wakes in the last hour. ${rows.length} message(s) waiting; run \`agentbus inbox --unread\`.`,
+            `AgentBus: wake paused — ${effectiveRateMax} wakes in the last hour. ${rows.length} message(s) waiting; run \`agentbus inbox --unread\`.`,
         };
       }
 
